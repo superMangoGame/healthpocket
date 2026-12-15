@@ -1,5 +1,7 @@
 "use client";
 
+import { examDateText } from "@/lib/exam-labels";
+import { ExamDate } from "@/components/ExamDate";
 import { CursorClick, X } from "@phosphor-icons/react/dist/ssr";
 import Link from "next/link";
 import { useEffect, useRef, useState } from "react";
@@ -32,24 +34,28 @@ function cellCount(
 }
 
 export function RiskAtlas({
-  years,
+  exams,
   rows,
   profileId,
 }: {
-  years: DashboardData["years"];
+  exams: DashboardData["years"];
   rows: RiskDomain[];
   profileId: string | null;
 }) {
-  const latestYear = years.at(-1)?.year;
-  const peakYear = years.reduce((peak, item) => {
-    const score = item.abnormal_count * 3 + item.attention_count;
-    const peakScore = peak.abnormal_count * 3 + peak.attention_count;
-    return score > peakScore ? item : peak;
-  }, years[0]);
+  const latestKey = exams.at(-1)?.exam_key;
+  const scrollRef = useRef<HTMLDivElement>(null);
+  useEffect(() => {
+    const track = scrollRef.current;
+    if (track) track.scrollLeft = track.scrollWidth;
+  }, [latestKey]);
+  const scores = exams.map((item) => item.abnormal_count * 3 + item.attention_count);
+  const peak = Math.max(...scores);
+  const peakExam = peak > 0 && scores.indexOf(peak) === scores.lastIndexOf(peak) ? exams[scores.indexOf(peak)] : null;
 
   const [selected, setSelected] = useState<{
     domainId: string;
     year: number;
+    examKey: string;
   } | null>(null);
   const [detail, setDetail] = useState<RiskDetail | null>(null);
   const [loading, setLoading] = useState(false);
@@ -64,7 +70,7 @@ export function RiskAtlas({
     setDetail(null);
     apiFetch<RiskDetail>(
       withProfile(
-        `/dashboard/risk-detail?domain_id=${selected.domainId}&year=${selected.year}`,
+        `/dashboard/risk-detail?domain_id=${selected.domainId}&year=${selected.year}&exam_key=${encodeURIComponent(selected.examKey)}`,
         profileId,
       ),
     )
@@ -87,9 +93,9 @@ export function RiskAtlas({
     <div className="risk-atlas">
       <div className="risk-atlas-heading">
         <div>
-          <h2 className="section-title">年度风险图谱</h2>
+          <h2 className="section-title">检查风险图谱</h2>
           <p>
-            按系统汇总历年体检与就医记录中的可信异常证据{peakYear?.year ? ` · 风险最集中年份 ${peakYear.year}` : ""}，点击任意数字查看原始证据。
+            每列对应一份体检报告或就医记录，点击异常或关注项查看原文。{peakExam ? `风险最集中的检查为 ${examDateText(peakExam)}。` : ""}
           </p>
         </div>
         <div className="risk-atlas-legend" aria-label="风险图谱图例">
@@ -105,18 +111,19 @@ export function RiskAtlas({
       </div>
 
       <div className="risk-atlas-main">
-        <div className="risk-atlas-scroll">
+        <div className="risk-atlas-scroll" ref={scrollRef}>
           <table className="risk-atlas-table">
             <thead>
               <tr>
-                <th>系统 / 年份</th>
-                {years.map((item) => (
+                <th>系统 / 检查</th>
+                {exams.map((item) => (
                   <th
-                    key={item.year}
-                    className={item.year === latestYear ? "latest" : ""}
+                    key={item.exam_key}
+                    title={`${item.exam_date ?? item.year} · ${item.source_label}`}
+                    className={item.exam_key === latestKey ? "latest" : ""}
                   >
-                    <span className="mono">{item.year}</span>
-                    {item.year === latestYear && <small>最新</small>}
+                    <span className="risk-date mono"><ExamDate label={item.date_label} /></span>
+                    {item.exam_key === latestKey && <small>最新</small>}
                   </th>
                 ))}
               </tr>
@@ -125,10 +132,8 @@ export function RiskAtlas({
               {rows.map((row) => (
                 <tr key={row.id}>
                   <th>{row.label}</th>
-                  {years.map((year) => {
-                    const cell = row.years.find(
-                      (item) => item.year === year.year,
-                    );
+                  {exams.map((exam, index) => {
+                    const cell = row.years[index];
                     const status = cell?.status || "insufficient";
                     const count = cellCount(
                       status,
@@ -141,26 +146,26 @@ export function RiskAtlas({
                       0;
                     const isSelected =
                       selected?.domainId === row.id &&
-                      selected?.year === year.year;
-                    const title = `${row.label} ${year.year}：${statusLabels[status]}，异常 ${cell?.abnormal_count || 0} 项，关注 ${cell?.attention_count || 0} 项`;
+                      selected.examKey === exam.exam_key;
+                    const title = `${row.label} ${exam.exam_date ?? exam.year} · ${exam.source_label}：${statusLabels[status]}，异常 ${cell?.abnormal_count || 0} 项，关注 ${cell?.attention_count || 0} 项`;
                     const cellClass = `risk-cell tone-${status}${isSelected ? " selected" : ""}`;
                     return (
                       <td
-                        key={year.year}
-                        className={year.year === latestYear ? "latest" : ""}
+                        key={exam.exam_key}
+                        className={exam.exam_key === latestKey ? "latest" : ""}
                       >
                         {risky ? (
                           <button
                             type="button"
                             className={cellClass}
                             title={title}
-                            aria-label={`${row.label}${year.year}年${statusLabels[status]}${count}项，点击查看明细`}
+                            aria-label={`${row.label}${exam.date_label}，${statusLabels[status]}${count}项，点击查看明细`}
                             aria-pressed={isSelected}
                             onClick={() =>
                               setSelected(
                                 isSelected
                                   ? null
-                                  : { domainId: row.id, year: year.year },
+                                  : { domainId: row.id, year: exam.year, examKey: exam.exam_key },
                               )
                             }
                           >
@@ -170,7 +175,7 @@ export function RiskAtlas({
                           <span
                             className={cellClass}
                             title={title}
-                            aria-label={`${row.label}${year.year}年${statusLabels[status]}${count}项`}
+                            aria-label={`${row.label}${exam.date_label}，${statusLabels[status]}${count}项`}
                           >
                             <strong className="mono">{count}</strong>
                           </span>
@@ -199,11 +204,11 @@ export function RiskAtlas({
                   重试
                 </button>
               </div>
-            ) : detail ? (
+            ) : detail?.exam_key === selected.examKey && detail.domain_id === selected.domainId ? (
               <>
                 <div className="risk-detail-head">
                   <h3>{detail.label}</h3>
-                  <span className="mono">{detail.year} 年</span>
+                  <span className="mono" title={`${detail.exam_date ?? detail.year} · ${detail.source_label}`}><ExamDate label={detail.date_label} /></span>
                   <button
                     type="button"
                     className="risk-detail-close"
@@ -224,7 +229,7 @@ export function RiskAtlas({
                 <div className="risk-detail-list">
                   {detail.evidence.length === 0 ? (
                     <div className="risk-detail-nothing">
-                      这一年的证据数量为 0，没有可展示的风险明细。
+                      本次检查没有可展示的风险明细。
                     </div>
                   ) : (
                     detail.evidence.map((item, index) => (
@@ -264,7 +269,7 @@ export function RiskAtlas({
             <div className="risk-detail-empty">
               <CursorClick size={28} weight="duotone" aria-hidden="true" />
               <p>
-                点击左侧有风险的年份色块，
+                点击左侧有风险的检查色块，
                 <br />
                 查看对应的异常指标与原文结论。
               </p>

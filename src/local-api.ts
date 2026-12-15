@@ -400,8 +400,8 @@ export class LocalApi {
     if (path === '/dashboard' && method === 'GET') return json(res, 200, this.aggregation.dashboard(this.profile(query.get('profile_id'))))
     if (path === '/dashboard/risk-detail' && method === 'GET') {
       const year = Number(query.get('year')); if (!query.has('year') || !Number.isInteger(year)) throw new HttpError(422, '请选择有效年份')
-      const detail = this.aggregation.riskDetail(this.profile(query.get('profile_id')), query.get('domain_id') ?? '', year)
-      if (!detail) throw new HttpError(404, '风险域不存在')
+      const detail = this.aggregation.riskDetail(this.profile(query.get('profile_id')), query.get('domain_id') ?? '', year, query.get('exam_key'))
+      if (!detail) throw new HttpError(404, '未找到对应的风险域或单次检查，请重新选择')
       return json(res, 200, detail)
     }
     if (path === '/metrics/definitions' && method === 'GET') {

@@ -1,9 +1,10 @@
 "use client";
 
+import { ExamDate } from "@/components/ExamDate";
 import { FilePdf } from "@phosphor-icons/react";
 import Link from "next/link";
 import { CategoryChip, CategoryIcon } from "@/components/RecordCategory";
-import { groupByYear, monthDay, parseSummary, recordFileUrl, type TimelineEntry } from "@/lib/records";
+import { groupByYear, timelineDate, parseSummary, recordFileUrl, type TimelineEntry } from "@/lib/records";
 
 const parseLabels: Record<string, string> = { queued: "等待解析", processing: "解析中", partial: "部分完成", failed: "解析失败" };
 const THUMBNAILS = 4;
@@ -39,7 +40,7 @@ export function RecordTimeline({ entries }: { entries: TimelineEntry[] }) {
           <ol className="record-entries">
             {group.entries.map((entry) => (
               <li className="record-entry" key={entry.key} data-category={entry.category}>
-                <time className="record-entry-date mono" dateTime={entry.date ?? undefined}>{monthDay(entry.date)}</time>
+                <time className="record-entry-date mono" dateTime={entry.date ?? undefined} title={entry.date ?? undefined}><ExamDate label={timelineDate(entry)} /></time>
                 <span className="record-entry-node" aria-hidden="true"><CategoryIcon category={entry.category} size={15} weight="bold" /></span>
                 <Link href={entry.href} className="record-entry-card">
                   <div className="record-entry-body">
@@ -51,6 +52,7 @@ export function RecordTimeline({ entries }: { entries: TimelineEntry[] }) {
                       )}
                     </div>
                     <p className="record-entry-meta">
+                      {entry.date && <span className="mono">{entry.date} · </span>}
                       {[entry.institution, entry.department].filter(Boolean).join(" · ") || (entry.kind === "exam" ? "未识别机构" : "未填写医院")}
                       {entry.files.length > 0 && <span className="mono"> · {entry.files.length} 个附件</span>}
                     </p>

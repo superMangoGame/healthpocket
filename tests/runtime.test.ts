@@ -1046,6 +1046,61 @@ test('token, origin and host checks prevent cross-site access to health data', (
   assert.equal(authorizedRequest(request({ host: '127.0.0.1:1234' }, '/heathpocket/api/data'), 'http://127.0.0.1:1234', 'secret'), false)
 })
 
+test('checkups and hospital visits keep separate risk columns, details and trends even on the same day', async () => {
+  const folder = await mkdtemp(join(tmpdir(), 'healthpocket-visits-'))
+  const previous = process.env.HEALTHPOCKET_DATA_DIR; process.env.HEALTHPOCKET_DATA_DIR = folder
+  const backend = new BackendManager(folder)
+  const server = createServer((req, res) => { void backend.proxy(req, res).catch((error) => { res.writeHead(500); res.end(String(error)) }) })
+  try {
+    await backend.ensureStarted(); server.listen(0, '127.0.0.1'); await once(server, 'listening')
+    const address = server.address(); assert.ok(address && typeof address !== 'string')
+    const api = `http://127.0.0.1:${address.port}${API_PREFIX}`
+    const db = backend.database
+    const profile = db.one<{ id: string }>('SELECT id FROM profiles')!.id
+    const addReport = (id: string, date: string, value: number, created: string) => {
+      db.run(`INSERT INTO reports (id,owner_id,profile_id,filename,stored_path,sha256,size_bytes,year,exam_date,template_type,parse_status,parser_version,created_at,updated_at)
+        VALUES (:id,'local-owner',:profile,'test.pdf','test.pdf',:sha,10,:year,:date,'test','completed','test',:created,:created)`,
+      { id, profile, sha: id.repeat(64), year: Number(date.slice(0, 4)), date, created })
+      db.run(`INSERT INTO measurements (id,owner_id,report_id,canonical_id,raw_name,value_numeric,ref_high,status,category,organ,confidence,page,raw_text)
+        VALUES (:id,'local-owner',:id,'alt','ALT',:value,40,:status,'肝胆功能','liver',0.96,1,'test')`,
+      { id, value, status: value > 40 ? 'abnormal' : 'normal' })
+    }
+    addReport('a', '2026-10-09', 21, '2026-11-01')
+    addReport('b', '2026-03-08', 56, '2026-11-02')
+    addReport('c', '2025-10-19', 43, '2026-11-03')
+    const agg = new Aggregation(db)
+    const before = agg.dashboard(profile)
+    assert.deepEqual(before.years.map((item) => item.date_label), ['2025', '26-03', '26-10'])
+    assert.deepEqual(before.latest_reports.map((item) => item.id), ['a', 'b', 'c'])
+    assert.equal(before.years.at(-1)?.status, 'normal')
+    addReport('d', '2026-10-15', 54, '2026-11-04')
+    // A separate hospital record can even have the same ID and date as a checkup.
+    db.run(`INSERT INTO medical_records (id,owner_id,profile_id,category,record_date,created_at,updated_at)
+      VALUES ('d','local-owner',:profile,'lab','2026-10-15','2026-11-05','2026-11-05')`, { profile })
+    db.run(`INSERT INTO record_files (id,owner_id,record_id,filename,sha256,mime_type,size_bytes,position,created_at)
+      VALUES ('f','local-owner','d','lab.pdf',:sha,'application/pdf',1,0,'2026-11-05')`, { sha: 'f'.repeat(64) })
+    db.run(`INSERT INTO record_measurements (id,owner_id,record_id,file_id,canonical_id,raw_name,value_numeric,ref_high,status,category,organ,confidence,page,raw_text)
+      VALUES ('lab','local-owner','d','f','alt','ALT',67,40,'abnormal','肝胆功能','liver',0.96,1,'test')`)
+    const dashboard = agg.dashboard(profile)
+    const liver = dashboard.risk_matrix.find((row) => row.id === 'hepatobiliary')!
+    assert.deepEqual(dashboard.years.map((item) => item.date_label), ['2025', '26-03', '26-10-09', '26-10-15·1', '26-10-15·2'])
+    assert.deepEqual(liver.years.map((item) => item.abnormal_count), [1, 1, 0, 1, 1])
+    assert.deepEqual(agg.timeline(profile, 'liver')!.years.map((item) => item.exam_key), ['report:c', 'report:b', 'report:a', 'report:d', 'record:d'])
+    assert.deepEqual(agg.trend(profile, 'alt', null)!.points.map((item) => item.value_numeric), [43, 56, 21, 54, 67])
+    const url = `${api}/dashboard/risk-detail?profile_id=${profile}&domain_id=hepatobiliary&year=2026`
+    assert.equal((await fetch(url)).status, 404, 'year alone is ambiguous')
+    for (const [key, value] of [['report:b', '56'], ['report:d', '54'], ['record:d', '67']]) {
+      const detail = await (await fetch(`${url}&exam_key=${encodeURIComponent(key)}`)).json()
+      assert.equal(detail.exam_key, key)
+      assert.deepEqual(detail.evidence.map((row: { value: string }) => row.value), [value])
+    }
+  } finally {
+    server.closeAllConnections(); server.close(); backend.dispose(); await backend.database.close()
+    if (previous === undefined) delete process.env.HEALTHPOCKET_DATA_DIR; else process.env.HEALTHPOCKET_DATA_DIR = previous
+    await rm(folder, { recursive: true, force: true })
+  }
+})
+
 test('legacy database is copied, risk evidence stays year-specific, and original bytes remain unchanged', async () => {
   const folder = await mkdtemp(join(tmpdir(), 'healthpocket-migration-test-'))
   const previous = process.env.HEALTHPOCKET_DATA_DIR; process.env.HEALTHPOCKET_DATA_DIR = folder

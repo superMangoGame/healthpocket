@@ -20,7 +20,7 @@ export default function InsightsPage() {
         profileId={activeProfileId}
         profileName={activeProfile?.name || "当前档案"}
         reportCount={activeProfile?.report_count}
-        beforeComposer={<CombinedAdvice profileId={activeProfileId} />}
+        beforeComposer={<CombinedAdvice key={activeProfileId} profileId={activeProfileId} />}
       />
     </>
   );

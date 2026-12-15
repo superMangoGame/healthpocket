@@ -1,8 +1,9 @@
 "use client";
 
+import { ExamDate } from "@/components/ExamDate";
 import Link from "next/link";
 import { CategoryIcon } from "@/components/RecordCategory";
-import { CATEGORY_LABELS, CATEGORY_SHORT_LABELS, TIMELINE_CATEGORIES, countByCategory, groupByYear, monthDay, type TimelineEntry } from "@/lib/records";
+import { CATEGORY_LABELS, CATEGORY_SHORT_LABELS, TIMELINE_CATEGORIES, countByCategory, groupByYear, timelineDate, type TimelineEntry } from "@/lib/records";
 
 const LISTED = 5;
 
@@ -45,7 +46,7 @@ export function YearArchive({ entries }: { entries: TimelineEntry[] }) {
                 {items.slice(0, LISTED).map((entry) => (
                   <li key={entry.key} data-category={entry.category}>
                     <Link href={entry.href}>
-                      <time className="mono">{monthDay(entry.date)}</time>
+                      <time className="mono" dateTime={entry.date ?? undefined} title={entry.date ?? undefined}><ExamDate label={timelineDate(entry)} /></time>
                       <i aria-hidden="true" />
                       <span title={entry.title}>{entry.title}</span>
                     </Link>

@@ -39,8 +39,8 @@ function ReportDetailView() {
       <header className="page-header">
         <div>
           <Link href="/reports" className="link" style={{ display: "inline-flex", gap: 6, alignItems: "center", fontSize: 12, marginBottom: 10 }}><ArrowLeft /> 返回报告库</Link>
-          <h1 className="page-title">{report.year || "未知年份"} 年体检报告</h1>
-          <p className="page-subtitle">{report.institution || "未识别机构"} · {report.exam_date || "日期待识别"} · {report.measurements.length} 项指标</p>
+          <h1 className="page-title">{report.exam_date ?? report.year ?? "日期待识别"} 体检报告</h1>
+          <p className="page-subtitle">{report.institution || "未识别机构"} · {report.filename} · {report.measurements.length} 项指标</p>
         </div>
         <a className="button" href={`${apiUrl(`/reports/${id}/file`)}#page=${page}`} target="_blank" rel="noreferrer"><FilePdf /> 新窗口打开</a>
       </header>

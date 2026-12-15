@@ -848,6 +848,51 @@ textarea:focus-visible {
   font-feature-settings: "tnum";
 }
 
+.exam-date {
+  display: inline-flex;
+  align-items: center;
+  gap: 3px;
+  vertical-align: middle;
+  line-height: 1;
+  white-space: nowrap;
+  letter-spacing: normal;
+}
+
+.exam-date-year {
+  font-size: max(15px, 1em);
+  font-weight: 650;
+}
+
+.exam-date-parts {
+  display: grid;
+  gap: 1px;
+  font-size: max(10px, 0.52em);
+  font-weight: 550;
+  text-align: center;
+}
+
+.exam-date sup {
+  align-self: flex-start;
+  top: 0;
+  line-height: 1;
+  font-size: 9px;
+  color: var(--accent);
+}
+
+.exam-date-tick,
+.risk-date {
+  display: inline-flex;
+  width: 48px;
+  height: 24px;
+  justify-content: center;
+  align-items: center;
+}
+
+.exam-date-tick {
+  font-size: 12px;
+  color: var(--muted);
+}
+
 .link {
   color: var(--accent);
   font-weight: 600;
@@ -1196,10 +1241,23 @@ textarea:focus-visible {
   white-space: nowrap;
 }
 
+.risk-atlas-table th:first-child {
+  position: sticky;
+  left: 0;
+  z-index: 1;
+  background: var(--surface);
+  box-shadow: 6px 0 var(--surface);
+}
+
 .risk-atlas-table thead th:first-child {
   text-align: left;
   padding-left: 2px;
   min-width: 92px;
+}
+
+.risk-atlas-table thead th:not(:first-child) {
+  padding-inline: 0;
+  vertical-align: top;
 }
 
 .risk-atlas-table thead th.latest {
@@ -1405,6 +1463,8 @@ button.risk-cell:hover {
   align-items: stretch;
 }
 
+.dashboard-card:only-child { grid-column: 1 / -1; }
+
 .dashboard-card {
   display: flex;
   flex-direction: column;
@@ -1507,7 +1567,7 @@ button.risk-cell:hover {
 
 .year-card-list li a {
   display: grid;
-  grid-template-columns: 42px 7px minmax(0, 1fr);
+  grid-template-columns: 48px 7px minmax(0, 1fr);
   align-items: center;
   gap: 8px;
   font-size: 12.5px;
@@ -1533,7 +1593,7 @@ button.risk-cell:hover {
   border-radius: 50%;
 }
 
-.year-card-list span {
+.year-card-list li a > span {
   overflow: hidden;
   text-overflow: ellipsis;
   white-space: nowrap;
@@ -2546,6 +2606,8 @@ button.risk-cell:hover {
 /* ==========================================================================
  * 3D Body Atlas Page
  * ========================================================================== */
+
+.anatomy-toolbar .select { max-width: min(260px, 80vw); }
 
 .anatomy-toolbar {
   display: flex;
@@ -3810,7 +3872,6 @@ button.risk-cell:hover {
 
 .gd-advice-head h3 svg { color: var(--accent); }
 .gd-advice-head h3 small { font-size: 12px; font-weight: 500; color: var(--muted); }
-.combined-advice-actions { display: flex; gap: 8px; }
 .gd-advice-summary { margin: 0; font-size: 13.5px; line-height: 1.65; color: var(--text); }
 .gd-advice-hint { margin: 0; font-size: 12.5px; color: var(--muted); line-height: 1.6; }
 .gd-advice-error { margin: 0; font-size: 12.5px; color: var(--abnormal); }
@@ -3851,7 +3912,38 @@ button.risk-cell:hover {
 .priority-low { background: var(--normal-soft); color: var(--normal); }
 .gd-advice-list ul { margin: 0; padding-left: 18px; display: grid; gap: 4px; font-size: 13px; color: var(--text-soft); }
 .gd-advice-list details { font-size: 12.5px; color: var(--muted); }
-.gd-advice-list details summary { cursor: pointer; font-weight: 600; color: var(--accent); }
+.gd-advice-list details:not(.advice-item) summary { cursor: pointer; font-weight: 600; color: var(--accent); }
+
+.combined-advice .gd-advice-list { gap: 6px; }
+.combined-advice .gd-advice-list > li { padding: 0; }
+.combined-advice summary {
+  cursor: pointer;
+  list-style: none;
+  border-radius: var(--radius-sm);
+}
+.combined-advice summary::-webkit-details-marker { display: none; }
+.combined-advice summary:focus-visible { outline: 2px solid var(--accent); }
+.advice-item summary { padding: 8px 12px; color: var(--text); }
+.advice-item h4 {
+  display: grid;
+  grid-template-columns: auto minmax(0, 1fr) auto auto;
+  overflow-wrap: anywhere;
+}
+.advice-caret { color: var(--muted); font-size: 14px; }
+.combined-advice summary:hover .advice-caret { color: var(--accent); }
+.combined-advice details[open] > summary .advice-caret { transform: rotate(180deg); }
+.advice-details { display: grid; gap: 8px; overflow-wrap: anywhere; }
+.advice-item .advice-details { padding: 2px 12px 12px; }
+.advice-item p { margin: 0; }
+.advice-notes summary {
+  display: flex;
+  align-items: center;
+  gap: 6px;
+  color: var(--muted);
+  font-size: 12.5px;
+}
+.advice-notes .advice-details { margin-top: 8px; }
+
 .gd-advice-cautions { padding: 10px 14px; border-radius: var(--radius-sm); background: var(--attention-soft); color: var(--attention); font-size: 12.5px; }
 .gd-advice-cautions p { margin: 0; }
 .gd-advice-meta { font-size: 11.5px; color: var(--muted); }
@@ -3931,6 +4023,14 @@ button.risk-cell:hover {
   max-height: 58dvh;
   overflow-y: auto;
   padding: 4px 2px;
+}
+
+.aui-thread-viewport:has(+ .combined-advice) {
+  min-height: 0;
+}
+
+.aui-thread-viewport:has(+ .combined-advice) .chat-suggestions {
+  padding-block: 0;
 }
 
 .aui-message {

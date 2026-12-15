@@ -1,5 +1,7 @@
 "use client";
 
+import { examDateText } from "@/lib/exam-labels";
+import { ExamDate } from "@/components/ExamDate";
 import { ArrowCounterClockwise, CaretDown, CursorClick, Stack } from "@phosphor-icons/react";
 import dynamic from "next/dynamic";
 import Link from "next/link";
@@ -66,10 +68,10 @@ const statusLabels: Record<HealthStatus, string> = {
 };
 
 const statusDescriptions: Record<HealthStatus, string> = {
-  normal: "本年度可信关联检查未见明确异常标记。",
-  attention: "本年度部分关联项目被报告标记为需要关注。",
-  abnormal: "本年度报告中存在明确异常标记，请查看对应原文。",
-  insufficient: "本年度没有足够的可信检查数据，不沿用其他年份状态。",
+  normal: "本次关联检查未见明确异常标记。",
+  attention: "本次部分关联项目被报告标记为需要关注。",
+  abnormal: "本次报告中存在明确异常标记，请查看对应原文。",
+  insufficient: "本次没有足够的可信检查数据，不沿用其他检查的状态。",
 };
 
 const fallbackColors: Record<HealthStatus, string> = {
@@ -118,7 +120,7 @@ export default function BodyPage() {
   const [layerPanelOpen, setLayerPanelOpen] = useState(false);
   const [onlyRiskyOrgans, setOnlyRiskyOrgans] = useState(false);
   const [timelines, setTimelines] = useState<Record<string, OrganTimeline>>({});
-  const [year, setYear] = useState<number | null>(null);
+  const [examKey, setExamKey] = useState<string | null>(null);
   const [webgl, setWebgl] = useState(true);
   const [resetKey, setResetKey] = useState(0);
   const [error, setError] = useState("");
@@ -132,7 +134,7 @@ export default function BodyPage() {
     if (!activeProfileId) return;
     const request = ++requestVersion.current;
     setTimelines({});
-    setYear(null);
+    setExamKey(null);
     setError("");
     try { const canvas = document.createElement("canvas"); setWebgl(Boolean(canvas.getContext("webgl2") || canvas.getContext("webgl"))); } catch { setWebgl(false); }
     Promise.all(allOrganOptions.map(async ([id]) => [id, await apiFetch<OrganTimeline>(withProfile(`/organs/${id}/timeline`, activeProfileId))] as const))
@@ -142,8 +144,8 @@ export default function BodyPage() {
         setTimelines(map);
         const inferredSex = inferredAnatomySex(map);
         if (inferredSex) setAnatomySex(inferredSex);
-        const allYears = entries.flatMap(([, timeline]) => timeline.years.map((item) => item.year));
-        setYear(allYears.length ? Math.max(...allYears) : new Date().getFullYear());
+        // All organs share the same chronological list, including visits with no evidence.
+        setExamKey(entries[0]?.[1].years.at(-1)?.exam_key ?? null);
       }).catch((reason) => { if (request === requestVersion.current) setError(reason.message); });
   }, [activeProfileId]);
   const changeAnatomySex = (next: AnatomySex) => {
@@ -163,36 +165,37 @@ export default function BodyPage() {
   const presetIsActive = (systems: AtlasSystemId[]) =>
     systems.length === visibleSystems.length && systems.every((system) => visibleSystems.includes(system));
   const timeline = timelines[selected];
-  const current = timeline?.years.find((item) => item.year === year);
-  const statuses = useMemo(() => Object.fromEntries(organOptions.map(([id]) => [id, timelines[id]?.years.find((item) => item.year === year)?.status || "insufficient"])), [organOptions, timelines, year]) as Record<string, HealthStatus>;
+  const current = timeline?.years.find((item) => item.exam_key === examKey);
+  const statuses = useMemo(() => Object.fromEntries(organOptions.map(([id]) => [id, timelines[id]?.years.find((item) => item.exam_key === examKey)?.status || "insufficient"])), [organOptions, timelines, examKey]) as Record<string, HealthStatus>;
   const abnormalOrganCount = organOptions.filter(
     ([id]) => id !== "blood" && id !== "metabolic" && statuses[id] === "abnormal",
   ).length;
-  const allYears = useMemo(() => [...new Set(Object.values(timelines).flatMap((item) => item.years.map((entry) => entry.year)))].sort(), [timelines]);
   useEffect(() => {
     const track = timelineRef.current;
     const active = track?.querySelector<HTMLElement>(".organ-year.active");
     if (!track || !active) return;
     const centeredLeft = active.offsetLeft - (track.clientWidth - active.offsetWidth) / 2;
     track.scrollTo({ left: Math.max(0, centeredLeft), behavior: "smooth" });
-  }, [selected, timeline, year]);
+  }, [selected, timeline, examKey]);
 
   return (
     <>
       <header className="page-header">
-        <div><h1 className="page-title">人体健康图谱</h1><p className="page-subtitle">查看 {activeProfile?.name || "当前档案"} 的器官年度状态。3D 底图来自 Human Atlas / BodyParts3D，模型仅用于报告导航。</p></div>
+        <div><h1 className="page-title">人体健康图谱</h1><p className="page-subtitle">查看 {activeProfile?.name || "当前档案"} 每次检查的器官状态。3D 底图来自 Human Atlas / BodyParts3D，模型仅用于报告导航。</p></div>
         <div className="anatomy-toolbar">
           <div className="segmented-control" aria-label="选择性别相关器官标记" title="Human Atlas 底图为成年男性参考模型；女性模式会补充女性特异器官导航标记">
             <button className={anatomySex === "female" ? "active" : ""} aria-pressed={anatomySex === "female"} onClick={() => changeAnatomySex("female")}>女性标记</button>
             <button className={anatomySex === "male" ? "active" : ""} aria-pressed={anatomySex === "male"} onClick={() => changeAnatomySex("male")}>男性标记</button>
           </div>
-          <select className="select mono" aria-label="选择年份" value={year || ""} onChange={(event) => setYear(Number(event.target.value))}>{allYears.map((item) => <option key={item}>{item}</option>)}</select>
+          <select className="select mono" aria-label="选择检查" value={examKey ?? ""} onChange={(event) => setExamKey(event.target.value)}>
+            {timeline?.years.map((item) => <option key={item.exam_key} value={item.exam_key}>{examDateText(item)} · {item.source_label}</option>)}
+          </select>
         </div>
       </header>
       {error && <div className="error">{error}</div>}
       <section className="body-grid">
         <div className="panel anatomy-canvas">
-          <div className="canvas-hint"><CursorClick size={17} /> 拆解后悬停查看独立中文结构名 <span className="map-key tone-abnormal">● {year} 年异常器官 {abnormalOrganCount} 个</span><span className="map-key tone-attention">● 关注高亮</span></div>
+          <div className="canvas-hint"><CursorClick size={17} /> 拆解后悬停查看独立中文结构名 <span className="map-key tone-abnormal">● {current && <ExamDate label={current.date_label} />} 异常器官 {abnormalOrganCount} 个</span><span className="map-key tone-attention">● 关注高亮</span></div>
           <button className="canvas-reset" onClick={() => { setExplodeProgress(0); setResetKey((value) => value + 1); }}><ArrowCounterClockwise /> 重置视角</button>
           <div className={`atlas-layer-control ${layerPanelOpen ? "open" : ""}`}>
             <button
@@ -292,25 +295,25 @@ export default function BodyPage() {
           </div>
         </nav>
         <aside className="panel organ-detail">
-          <div className="organ-title"><h2>{organTitles[selected] || timeline?.label || organOptions.find(([id]) => id === selected)?.[1]}</h2><span className="organ-year-label mono">{year}</span></div>
+          <div className="organ-title"><h2>{organTitles[selected] || timeline?.label || organOptions.find(([id]) => id === selected)?.[1]}</h2><span className="organ-year-label mono">{current && <ExamDate label={current.date_label} />}</span></div>
           <div className={`organ-status-summary tone-${current?.status || "insufficient"}`}>
             <div className="organ-status-line"><span className="organ-status-dot" aria-hidden="true" /><strong>{statusLabels[current?.status || "insufficient"]}</strong>{current && <span className="organ-status-count mono">异常 {current.abnormal_count} · 关注 {current.attention_count}</span>}</div>
             <p>{statusDescriptions[current?.status || "insufficient"]}</p>
           </div>
           <section className="organ-history">
-            <div className="section-head"><h3>历年变化</h3><span className="muted">点击年份切换</span></div>
-            <div ref={timelineRef} className="organ-timeline" role="list" aria-label={`${organTitles[selected] || timeline?.label || "器官"}历年状态`}>
+            <div className="section-head"><h3>历次检查</h3><span className="muted">点击日期切换</span></div>
+            <div ref={timelineRef} className="organ-timeline" role="list" aria-label={`${organTitles[selected] || timeline?.label || "器官"}历次检查状态`}>
               {timeline?.years.map((item) => (
-                <button key={item.year} role="listitem" aria-label={`${item.year}年，${statusLabels[item.status]}`} aria-pressed={year === item.year} className={`organ-year tone-${item.status} ${year === item.year ? "active" : ""}`} onClick={() => setYear(item.year)}>
+                <button key={item.exam_key} title={`${item.exam_date ?? item.year} · ${item.source_label}`} role="listitem" aria-label={`${item.date_label}，${statusLabels[item.status]}`} aria-pressed={examKey === item.exam_key} className={`organ-year tone-${item.status} ${examKey === item.exam_key ? "active" : ""}`} onClick={() => setExamKey(item.exam_key)}>
                   <span className="organ-year-marker" aria-hidden="true"><span className="organ-year-node mono">{item.abnormal_count + item.attention_count}</span></span>
-                  <strong className="mono organ-year-value">{item.year}</strong>
+                  <strong className="mono organ-year-value"><ExamDate label={item.date_label} /></strong>
                   <span className="organ-year-status">异常 {item.abnormal_count} · 关注 {item.attention_count}</span>
                 </button>
               ))}
             </div>
           </section>
           <section><div className="section-head"><h3>异常与关注明细</h3><span className="muted">{current?.evidence.length || 0} 项风险</span></div>
-            {!current?.evidence.length ? <div className="empty-state" style={{ minHeight: 280 }}><p>这一年没有可信的异常或关注项，不沿用其他年份状态。</p></div> : current.evidence.map((item, index) => (
+            {!current?.evidence.length ? <div className="empty-state" style={{ minHeight: 280 }}><p>本次检查没有可信的异常或关注项，不沿用其他检查的状态。</p></div> : current.evidence.map((item, index) => (
               <div className="evidence-row" key={`${item.title}-${index}`}>
                 <div><strong>{item.title}</strong>{item.anatomy_label && <span className="evidence-anatomy">{item.anatomy_label}</span>}{item.kind === "finding" && <div className="muted" style={{ marginTop: 4, lineHeight: 1.45 }}>{item.value}</div>}</div>
                 <div className="evidence-status"><div className="mono">{item.value || "—"}</div><StatusBadge status={item.status} compact /><small>{item.status_reason}</small></div>

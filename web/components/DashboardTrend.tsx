@@ -1,13 +1,17 @@
 "use client";
 
+import { ExamDateTick } from "@/components/ExamDate";
 import { useId } from "react";
+import { examLabels } from "@/lib/exam-labels";
 import { Area, CartesianGrid, ComposedChart, Line, ResponsiveContainer, Tooltip, XAxis, YAxis } from "recharts";
 import type { TrendSeries } from "@/lib/types";
 
 export function DashboardTrend({ series }: { series: TrendSeries | null }) {
   const gradientId = useId();
-  const data = series?.points.map((point) => ({
-    year: point.exam_date ?? String(point.year),
+  const labels = examLabels(series?.points ?? []);
+  const data = series?.points.map((point, index) => ({
+    exam_date: point.exam_date,
+    when: labels[index],
     value: point.value_numeric,
     low: point.ref_low,
     high: point.ref_high,
@@ -15,12 +19,12 @@ export function DashboardTrend({ series }: { series: TrendSeries | null }) {
   if (!data.length) {
     return (
       <div className="empty-state" style={{ minHeight: 240 }}>
-        <p>导入体检报告后，这里会显示关键指标的年度走势。</p>
+        <p>导入体检报告后，这里会显示关键指标的变化趋势。</p>
       </div>
     );
   }
   return (
-    <div className="chart-wrap" aria-label={`${series?.display_name}年度趋势图`}>
+    <div className="chart-wrap" aria-label={`${series?.display_name}历次检查趋势图`}>
       <ResponsiveContainer width="100%" height="100%">
         <ComposedChart data={data} margin={{ top: 18, right: 16, bottom: 4, left: -14 }}>
           <defs>
@@ -30,7 +34,7 @@ export function DashboardTrend({ series }: { series: TrendSeries | null }) {
             </linearGradient>
           </defs>
           <CartesianGrid stroke="var(--line)" vertical={false} strokeDasharray="3 3" />
-          <XAxis dataKey="year" tick={{ fill: "var(--muted)", fontSize: 11.5 }} axisLine={{ stroke: "var(--line)" }} tickLine={false} />
+          <XAxis dataKey="when" tick={ExamDateTick} height={34} axisLine={{ stroke: "var(--line)" }} tickLine={false} />
           <YAxis tick={{ fill: "var(--muted)", fontSize: 11.5 }} axisLine={false} tickLine={false} />
           <Tooltip
             contentStyle={{
@@ -41,6 +45,7 @@ export function DashboardTrend({ series }: { series: TrendSeries | null }) {
               color: "var(--text)",
               boxShadow: "var(--shadow)",
             }}
+            labelFormatter={(value, items) => items[0]?.payload?.exam_date ?? value}
             labelStyle={{ color: "var(--muted)", marginBottom: 4 }}
             formatter={(val, name) => [val, name === "value" ? (series?.display_name ?? "数值") : "参考上限"]}
           />

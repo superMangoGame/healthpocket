@@ -1,3 +1,4 @@
+import { examLabels } from "@/lib/exam-labels";
 import { apiFetch, apiUrl } from "@/lib/api";
 import type { EvidenceSource, MedicalRecord, RecordCategory, RecordFile, RecordParseStatus, ReportSummary } from "@/lib/types";
 
@@ -35,6 +36,7 @@ export interface TimelineEntry {
   title: string;
   /** YYYY-MM-DD; a checkup whose date was not recognized has none. */
   date: string | null;
+  dateLabel: string;
   year: number | null;
   institution: string | null;
   department: string | null;
@@ -48,22 +50,25 @@ export interface TimelineEntry {
 export const recordTitle = (record: Pick<MedicalRecord, "title" | "category">) => record.title || CATEGORY_LABELS[record.category];
 
 export function buildTimeline(reports: ReportSummary[], records: MedicalRecord[]): TimelineEntry[] {
-  const entries: TimelineEntry[] = [
-    ...reports.map((report): TimelineEntry => ({
-      key: `exam:${report.id}`, kind: "exam", id: report.id, category: "exam", title: "健康体检",
-      date: report.exam_date, year: report.year ?? (report.exam_date ? Number(report.exam_date.slice(0, 4)) : null),
+  type SourceEntry = Omit<TimelineEntry, "dateLabel"> & { created: string };
+  const entries = [
+    ...reports.map((report): SourceEntry => ({
+      key: `report:${report.id}`, kind: "exam", id: report.id, category: "exam", title: "健康体检",
+      created: report.created_at, date: report.exam_date, year: report.year ?? (report.exam_date ? Number(report.exam_date.slice(0, 4)) : null),
       institution: report.institution, department: null, notes: null, files: [], parseStatus: report.parse_status,
       href: `/reports/detail?id=${report.id}`,
     })),
-    ...records.map((record): TimelineEntry => ({
+    ...records.map((record): SourceEntry => ({
       key: `record:${record.id}`, kind: "record", id: record.id, category: record.category, title: recordTitle(record),
-      date: record.record_date, year: record.year, institution: record.institution, department: record.department,
+      created: record.created_at, date: record.record_date, year: record.year, institution: record.institution, department: record.department,
       notes: record.notes, files: record.files, parseStatus: null, href: `/reports/record?id=${record.id}`,
     })),
   ];
   // A checkup known only by its year sorts to the end of that year.
-  const sortKey = (entry: TimelineEntry) => entry.date ?? (entry.year ? `${entry.year}-00-00` : "0000");
-  return entries.sort((a, b) => sortKey(b).localeCompare(sortKey(a)));
+  const sortKey = (entry: SourceEntry) => entry.date ?? (entry.year ? `${entry.year}-00-00` : "0000");
+  entries.sort((a, b) => sortKey(a).localeCompare(sortKey(b)) || a.created.localeCompare(b.created) || a.key.localeCompare(b.key));
+  const labels = examLabels(entries.map(({ year, date }) => ({ year, exam_date: date })));
+  return entries.map((entry, index) => ({ ...entry, dateLabel: labels[index] })).reverse();
 }
 
 /** Newest year first; entries without any date come last. */
@@ -83,6 +88,10 @@ const pad = (value: number) => String(value).padStart(2, "0");
 export const localDateKey = (date: Date) => `${date.getFullYear()}-${pad(date.getMonth() + 1)}-${pad(date.getDate())}`;
 /** "2024-03-15" → "03/15". */
 export const monthDay = (date: string | null) => (date ? `${date.slice(5, 7)}/${date.slice(8, 10)}` : "日期待定");
+
+/** Preserve month/day for a single entry under a year heading, including after filtering. */
+export const timelineDate = (entry: TimelineEntry) =>
+  entry.dateLabel === String(entry.year) || !entry.year ? monthDay(entry.date) : entry.dateLabel;
 
 function validDate(year: number, month: number, day: number): string | null {
   const date = new Date(year, month - 1, day);

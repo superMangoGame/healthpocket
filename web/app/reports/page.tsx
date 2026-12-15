@@ -1,5 +1,6 @@
 "use client";
 
+import { ExamDate } from "@/components/ExamDate";
 import { ArrowClockwise, FilePdf, Trash } from "@phosphor-icons/react";
 import Link from "next/link";
 import { useSearchParams } from "next/navigation";
@@ -90,6 +91,7 @@ function ReportsView() {
   }, [parsing, records, activeProfileId]);
 
   const entries = useMemo(() => buildTimeline(reports, records), [reports, records]);
+  const dateLabels = useMemo(() => new Map(entries.filter((entry) => entry.kind === "exam").map((entry) => [entry.id, entry.dateLabel])), [entries]);
   const years = useMemo(() => [...new Set(entries.map((entry) => entry.year).filter((value): value is number => value !== null))].sort((a, b) => b - a), [entries]);
   const inYear = useMemo(() => (year === "all" ? entries : entries.filter((entry) => entry.year === year)), [entries, year]);
   const counts = useMemo(() => countByCategory(inYear), [inYear]);
@@ -206,7 +208,7 @@ function ReportsView() {
             <table className="data-table">
               <thead>
                 <tr>
-                  <th>年份</th>
+                  <th>检查</th>
                   <th>体检日期</th>
                   <th>体检机构</th>
                   <th>解析模板</th>
@@ -218,7 +220,7 @@ function ReportsView() {
               <tbody>
                 {reports.map((report) => (
                   <tr key={report.id}>
-                    <td><Link className="link mono" href={`/reports/detail?id=${report.id}`}>{report.year || "-"}</Link></td>
+                    <td><Link className="link mono" href={`/reports/detail?id=${report.id}`}><ExamDate label={dateLabels.get(report.id) ?? "待识别"} /></Link></td>
                     <td className="mono">{report.exam_date || "待识别"}</td>
                     <td>{report.institution || "未识别机构"}</td>
                     <td>{templateLabels[report.template_type] || report.template_type}</td>
@@ -246,8 +248,8 @@ function ReportsView() {
 
       <ConfirmDialog
         open={Boolean(pendingDelete)}
-        title={`删除 ${pendingDelete?.year || "未知年份"} 年体检报告？`}
-        description="将永久移除该份体检报告及其全部解析指标和结论，此操作无法撤销。"
+        title={`删除 ${pendingDelete?.exam_date || pendingDelete?.year || "日期待识别"} 的体检报告？`}
+        description={`将永久移除「${pendingDelete?.filename}」及其全部解析指标和结论，此操作无法撤销。`}
         confirmLabel="确认删除"
         danger
         busy={deleting}

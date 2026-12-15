@@ -1,5 +1,6 @@
 "use client";
 
+import { ExamDate } from "@/components/ExamDate";
 import { CalendarCheck, Folders, Stack, WarningCircle } from "@phosphor-icons/react";
 import Link from "next/link";
 import { useCallback, useEffect, useMemo, useRef, useState } from "react";
@@ -89,25 +90,21 @@ export default function DashboardPage() {
 
   const summary = useMemo(() => {
     if (!data || !data.years.length) return null;
-    const latestYearObj = data.years.at(-1);
-    const latestYear = latestYearObj?.year;
-    const latestCells = data.risk_matrix
-      .map((row) => row.years.find((cell) => cell.year === latestYear))
-      .filter(Boolean);
+    const latest = data.years.at(-1)!;
+    const latestCells = data.risk_matrix.map((row) => row.years.at(-1));
     const abnormalCount = latestCells.reduce((sum, cell) => sum + (cell?.abnormal_count || 0), 0);
     const attentionCount = latestCells.reduce((sum, cell) => sum + (cell?.attention_count || 0), 0);
     const affectedSystems = latestCells.filter(
       (cell) => cell?.status === "abnormal" || cell?.status === "attention",
     ).length;
     return {
-      latestYear,
-      latestStatus: latestYearObj?.status ?? "insufficient",
+      latest,
       abnormalCount,
       attentionCount,
       affectedSystems,
-      yearSpan: data.years.length,
+      yearSpan: new Set(entries.map((entry) => entry.year).filter(Boolean)).size,
     };
-  }, [data]);
+  }, [data, entries]);
 
   return (
     <>
@@ -133,9 +130,9 @@ export default function DashboardPage() {
             action={<UploadDialog onComplete={load} />}
           />
         </div>
-      ) : data.report_count === 0 ? (
+      ) : data.report_count === 0 && !data.years.length ? (
         <>
-          <div className="notice">导入体检 PDF 报告后，这里将自动生成年度风险图谱、关键指标趋势与 AI 档案解读。</div>
+          <div className="notice">导入体检报告或识别就医记录后，这里会显示检查风险图谱和关键指标趋势。</div>
           <YearArchive entries={entries} />
         </>
       ) : (
@@ -144,15 +141,14 @@ export default function DashboardPage() {
             <section className="overview-kpis" aria-label="核心健康摘要">
               <article className="panel kpi-card">
                 <div className="kpi-head">
-                  <span className="kpi-label">最近体检</span>
+                  <span className="kpi-label">最近检查</span>
                   <span className="kpi-icon"><CalendarCheck size={17} /></span>
                 </div>
                 <div className="kpi-value">
-                  <strong className="mono">{summary.latestYear ?? "—"}</strong>
-                  <small>年度</small>
+                  <strong className="mono" title={summary.latest.exam_date ?? undefined}><ExamDate label={summary.latest.date_label} /></strong>
                 </div>
                 <div className="kpi-foot">
-                  <StatusBadge status={summary.latestStatus} compact />
+                  <StatusBadge status={summary.latest.status} compact />
                 </div>
               </article>
 
@@ -194,7 +190,7 @@ export default function DashboardPage() {
                   <small>份记录</small>
                 </div>
                 <div className="kpi-foot">
-                  <span className="muted">覆盖 {summary.yearSpan} 个体检年度</span>
+                  <span className="muted">覆盖 {summary.yearSpan} 个年份</span>
                 </div>
               </article>
             </section>
@@ -203,7 +199,7 @@ export default function DashboardPage() {
           <section className="panel dashboard-hero">
             <div className="dashboard-timeline">
               <RiskAtlas
-                years={data.years}
+                exams={data.years}
                 rows={data.risk_matrix}
                 profileId={activeProfileId}
               />
@@ -227,11 +223,11 @@ export default function DashboardPage() {
               </div>
             </div>
 
-            <div className="panel dashboard-card">
+            {data.report_count > 0 && <div className="panel dashboard-card">
               <div className="panel-header">
                 <div>
                   <h2 className="section-title">最近体检报告</h2>
-                  <p className="panel-subtitle">点击年份直接进入双栏原文对照</p>
+                  <p className="panel-subtitle">点击日期查看报告原文和指标</p>
                 </div>
                 <Link href="/reports" className="link">全部报告 →</Link>
               </div>
@@ -239,29 +235,28 @@ export default function DashboardPage() {
                 <table className="data-table">
                   <thead>
                     <tr>
-                      <th>年份</th>
+                      <th>检查日期</th>
                       <th>机构</th>
                       <th>状态</th>
                     </tr>
                   </thead>
                   <tbody>
                     {data.latest_reports.map((report) => {
-                      const yearStatus =
-                        data.years.find((item) => item.year === report.year)
-                          ?.status || "insufficient";
+                      const exam = data.years.find((item) => item.exam_key === `report:${report.id}`);
                       return (
                         <tr key={report.id}>
                           <td>
                             <Link
                               className="link mono"
+                              title={report.exam_date ?? report.filename}
                               href={`/reports/detail?id=${report.id}`}
                             >
-                              {report.year || "-"}
+                              <ExamDate label={exam?.date_label ?? "待识别"} />
                             </Link>
                           </td>
                           <td>{report.institution || "未识别机构"}</td>
                           <td>
-                            <StatusBadge status={yearStatus} compact />
+                            <StatusBadge status={exam?.status ?? "insufficient"} compact />
                           </td>
                         </tr>
                       );
@@ -269,7 +264,7 @@ export default function DashboardPage() {
                   </tbody>
                 </table>
               </div>
-            </div>
+            </div>}
           </section>
         </>
       )}

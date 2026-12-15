@@ -134,22 +134,27 @@ export interface ReportDetail extends ReportSummary {
   findings: Finding[];
 }
 
+/** Each entry represents one report or medical record, even when dates coincide. */
+export interface Exam {
+  exam_key: string;
+  year: number;
+  exam_date: string | null;
+  date_label: string;
+  source_label: string;
+}
+
 export interface DashboardData {
   report_count: number;
   year_from: number | null;
   year_to: number | null;
-  years: Array<{
-    year: number;
-    status: HealthStatus;
-    abnormal_count: number;
-    attention_count: number;
-  }>;
+  years: RiskCell[];
   recent_findings: Array<{
     id: string;
     title: string;
     content: string;
     severity: HealthStatus;
     year: number;
+    exam_date: string | null;
     report_id: string;
     page: number;
   }>;
@@ -157,8 +162,7 @@ export interface DashboardData {
   risk_matrix: RiskDomain[];
 }
 
-export interface RiskCell {
-  year: number;
+export interface RiskCell extends Exam {
   status: HealthStatus;
   abnormal_count: number;
   attention_count: number;
@@ -184,10 +188,9 @@ export interface RiskEvidence extends EvidenceSource {
   page: number;
 }
 
-export interface RiskDetail {
+export interface RiskDetail extends Exam {
   domain_id: string;
   label: string;
-  year: number;
   abnormal_count: number;
   attention_count: number;
   evidence: RiskEvidence[];
@@ -249,8 +252,7 @@ export interface OrganTimeline {
   organ: string;
   label: string;
   rules_version: string;
-  years: Array<{
-    year: number;
+  years: Array<Exam & {
     status: HealthStatus;
     abnormal_count: number;
     attention_count: number;

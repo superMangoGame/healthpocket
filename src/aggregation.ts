@@ -4,13 +4,14 @@ import { NORMAL_FINDING_RE, EXPLANATORY_FINDING_RE } from './parser.ts'
 import { collapseDoubledPhrases } from './report-layout.ts'
 import { ANATOMY_BY_ID, organOfAnatomy } from '../web/lib/anatomy.ts'
 import { recordSourceLabel, type RecordCategory } from './records.ts'
-import type { ReportSummary, Measurement, Finding, OrganEvidence } from '../web/lib/types.ts'
+import { examLabels } from '../web/lib/exam-labels.ts'
+import type { Exam, ReportSummary, Measurement, Finding, OrganEvidence } from '../web/lib/types.ts'
 
 /** Columns the health_* views add: which document a row came from. `report_id` is that document, a report or a medical record. */
-type SourceColumns = { origin: 'report' | 'record'; file_id: string | null; source_category: string; source_title: string | null }
+type SourceColumns = { source_created_at: string; origin: 'report' | 'record'; file_id: string | null; source_category: string; source_title: string | null }
 export type DbReport = ReportSummary & { stored_path: string; owner_id: string } & Record<string, unknown>
 export type DbMeasurement = Measurement & { report_id: string; year: number; exam_date: string | null } & Partial<SourceColumns> & Record<string, unknown>
-export type DbFinding = Finding & { report_id: string; year: number } & Partial<SourceColumns> & Record<string, unknown>
+export type DbFinding = Finding & { report_id: string; year: number; exam_date: string | null } & Partial<SourceColumns> & Record<string, unknown>
 
 /** Where a piece of evidence links back to, for the risk atlas, organ timeline and trends. */
 export const sourceOf = (row: Partial<SourceColumns>) => ({ origin: row.origin ?? 'report', file_id: row.file_id ?? null,
@@ -74,16 +75,34 @@ export class Aggregation {
   constructor(private db: LocalDatabase) {}
 
   reports(profile: string): DbReport[] {
-    return this.db.rows<DbReport>('SELECT * FROM reports WHERE profile_id = :profile ORDER BY year DESC, created_at DESC', { profile })
+    return this.db.rows<DbReport>('SELECT * FROM reports WHERE profile_id = :profile ORDER BY year DESC, exam_date DESC, created_at DESC, id DESC', { profile })
   }
 
   private collect(profile: string) {
     const reports = this.reports(profile)
-    const found = new Set(reports.map((report) => report.year).filter((year): year is number => year !== null))
-    const map = new Map<string, Evidence[]>()
-    // A year with only medical records still gets a column once something was recognized from them.
-    const add = (year: number, organ: string, item: Evidence) => {
-      const key = `${year}:${organ}`; const list = map.get(key) ?? []; list.push(item); map.set(key, list); found.add(year)
+    // Group only within one document. A visit can have several recognized attachments.
+    const visits = new Map<string, {
+      exam: Omit<Exam, 'date_label'>
+      created: string
+      organs: Map<string, Evidence[]>
+    }>()
+    for (const report of reports) {
+      if (report.year === null) continue
+      const exam_key = `report:${report.id}`
+      visits.set(exam_key, { exam: { exam_key, year: report.year, exam_date: report.exam_date, source_label: report.institution || '体检报告' },
+        created: report.created_at, organs: new Map() })
+    }
+    const add = (row: DbMeasurement | DbFinding, organ: string, item: Evidence) => {
+      const exam_key = `${row.origin}:${row.report_id}`
+      let visit = visits.get(exam_key)
+      if (!visit) {
+        visit = { exam: { exam_key, year: row.year, exam_date: row.exam_date, source_label: item.source_label || '就医记录' },
+          created: row.source_created_at ?? '', organs: new Map() }
+        visits.set(exam_key, visit)
+      }
+      const list = visit.organs.get(organ) ?? []
+      list.push(item)
+      visit.organs.set(organ, list)
     }
     for (const item of this.db.rows<DbMeasurement>(`SELECT * FROM health_measurements
       WHERE profile_id=:profile AND year IS NOT NULL AND confidence>=0.8`, { profile })) {
@@ -96,7 +115,7 @@ export class Aggregation {
       else if (item.value_numeric !== null && item.ref_high !== null && item.value_numeric > item.ref_high) reason = `高于参考上限 ${item.ref_high}`
       else if (item.value_numeric !== null && (item.ref_low !== null || item.ref_high !== null)) reason = '结果位于参考范围内'
       else if (item.value_text) reason = `报告结果：${item.value_text}`
-      add(item.year, organ, { kind: 'measurement', title: METRIC_BY_ID.get(item.canonical_id)?.display_name ?? item.raw_name,
+      add(item, organ, { kind: 'measurement', title: METRIC_BY_ID.get(item.canonical_id)?.display_name ?? item.raw_name,
         value: item.value_text ?? (item.value_numeric === null ? null : `${item.value_numeric} ${item.unit ?? ''}`.trim()),
         reference: item.ref_text, status: item.status, flag: item.flag, status_reason: reason, confidence: item.confidence,
         report_id: item.report_id, page: item.page, ...sourceOf(item), anatomy_id: anatomy, anatomy_label: anatomyLabel(anatomy), risk_key: `metric:${item.canonical_id}` })
@@ -109,46 +128,57 @@ export class Aggregation {
       const text = `${item.title} ${item.content}`
       if (!organ || (item.severity !== 'normal' && (NORMAL_FINDING_RE.test(text) || EXPLANATORY_FINDING_RE.test(text)))) continue
       const reason = item.origin === 'record' ? (item.source === 'item' ? '化验单异常标记' : `来自${item.section ?? '诊断'}`) : sourceReasons[String(item.source)] ?? '来自报告结论'
-      add(item.year, organ, { kind: 'finding', title: item.title, value: item.content, reference: null, status: item.severity,
+      add(item, organ, { kind: 'finding', title: item.title, value: item.content, reference: null, status: item.severity,
         flag: null, status_reason: reason, confidence: item.confidence, report_id: item.report_id, page: item.page, ...sourceOf(item),
         anatomy_id: anatomy, anatomy_label: anatomyLabel(anatomy), risk_key: findingKey(item) })
     }
-    return { reports, years: [...found].sort((a, b) => a - b), map }
+    const sorted = [...visits.values()].sort((a, b) => a.exam.year - b.exam.year
+      || (a.exam.exam_date ?? '').localeCompare(b.exam.exam_date ?? '')
+      || a.created.localeCompare(b.created) || a.exam.exam_key.localeCompare(b.exam.exam_key))
+    const labels = examLabels(sorted.map(({ exam }) => exam))
+    return { reports, visits: sorted.map(({ exam, organs }, index) => ({
+      exam: { ...exam, date_label: labels[index]! }, organs,
+    })) }
   }
 
   dashboard(profile: string) {
-    const { reports, years, map } = this.collect(profile)
-    const cell = (year: number, items: Evidence[]) => {
+    const { reports, visits } = this.collect(profile)
+    const cell = (exam: Exam, items: Evidence[]) => {
       const { abnormal_count, attention_count } = selectEvidence(items)
-      return { year, status: overallStatus(items.map((item) => item.status)), abnormal_count, attention_count, evidence_count: abnormal_count + attention_count }
+      return { ...exam, status: overallStatus(items.map((item) => item.status)), abnormal_count, attention_count, evidence_count: abnormal_count + attention_count }
     }
-    return { report_count: reports.length, year_from: years[0] ?? null, year_to: years.at(-1) ?? null,
-      years: years.map((year) => cell(year, [...map].filter(([key]) => key.startsWith(`${year}:`)).flatMap(([, items]) => items))),
+    return { report_count: reports.length, year_from: visits[0]?.exam.year ?? null, year_to: visits.at(-1)?.exam.year ?? null,
+      years: visits.map(({ exam, organs }) => cell(exam, [...organs.values()].flat())),
       latest_reports: reports.slice(0, 8).map(reportSummary),
-      recent_findings: this.db.rows(`SELECT id,title,content,severity,year,report_id,page,origin,file_id FROM health_findings WHERE profile_id=:profile AND severity IN ('abnormal','attention') ORDER BY year DESC,severity DESC LIMIT 8`, { profile }),
-      risk_matrix: RISK_DOMAINS.map(([id, label, organs]) => ({ id, label, years: years.map((year) => cell(year, organs.flatMap((organ) => map.get(`${year}:${organ}`) ?? []))) })) }
+      recent_findings: this.db.rows(`SELECT id,title,content,severity,year,exam_date,report_id,page,origin,file_id FROM health_findings WHERE profile_id=:profile AND severity IN ('abnormal','attention') ORDER BY year DESC,exam_date DESC,source_created_at DESC,severity DESC LIMIT 8`, { profile }),
+      risk_matrix: RISK_DOMAINS.map(([id, label, targets]) => ({ id, label,
+        years: visits.map(({ exam, organs }) => cell(exam, targets.flatMap((organ) => organs.get(organ) ?? []))) })) }
   }
 
-  riskDetail(profile: string, domain: string, year: number) {
+  riskDetail(profile: string, domain: string, year: number, examKey?: string | null) {
     const entry = RISK_DOMAINS.find(([id]) => id === domain)
     if (!entry) return null
-    const { map } = this.collect(profile)
-    return { domain_id: domain, label: entry[1], year, ...selectEvidence(entry[2].flatMap((organ) => map.get(`${year}:${organ}`) ?? [])) }
+    const { visits } = this.collect(profile)
+    const matches = visits.filter(({ exam }) => exam.year === year && (examKey == null || exam.exam_key === examKey))
+    // Older clients can request a year alone only when that identifies one visit.
+    const visit = matches.length === 1 ? matches[0] : null
+    if (!visit) return null
+    return { domain_id: domain, label: entry[1], ...visit.exam, ...selectEvidence(entry[2].flatMap((organ) => visit.organs.get(organ) ?? [])) }
   }
 
   timeline(profile: string, organ: string) {
     if (!ORGAN_LABELS[organ]) return null
-    const { years, map } = this.collect(profile)
-    return { organ, label: ORGAN_LABELS[organ], rules_version: RULES_VERSION, years: years.map((year) => {
-      const items = map.get(`${year}:${organ}`) ?? []
-      return { year, status: overallStatus(items.map((item) => item.status)), ...selectEvidence(items) }
+    const { visits } = this.collect(profile)
+    return { organ, label: ORGAN_LABELS[organ], rules_version: RULES_VERSION, years: visits.map(({ exam, organs }) => {
+      const items = organs.get(organ) ?? []
+      return { ...exam, status: overallStatus(items.map((item) => item.status)), ...selectEvidence(items) }
     }) }
   }
 
   trendRows(profile: string, canonical?: string) {
     return this.db.rows<DbMeasurement>(`SELECT * FROM health_measurements
       WHERE profile_id=:profile AND year IS NOT NULL AND confidence>=0.8 AND (value_numeric IS NOT NULL OR value_text IS NOT NULL)
-      ${canonical ? 'AND canonical_id=:canonical' : ''} ORDER BY year,exam_date`, { profile, ...(canonical ? { canonical } : {}) })
+      ${canonical ? 'AND canonical_id=:canonical' : ''} ORDER BY year,exam_date,source_created_at,origin,report_id,file_id,page,id`, { profile, ...(canonical ? { canonical } : {}) })
   }
 
   trend(profile: string, canonical: string, unit: string | null) {

@@ -1,7 +1,9 @@
 "use client";
 
+import { ExamDateTick } from "@/components/ExamDate";
 import { MagnifyingGlass, TrendDown, TrendUp, X } from "@phosphor-icons/react";
 import { useEffect, useId, useMemo, useState } from "react";
+import { examLabels } from "@/lib/exam-labels";
 import { Area, CartesianGrid, ComposedChart, Line, ReferenceLine, ResponsiveContainer, Tooltip, XAxis, YAxis } from "recharts";
 import Link from "next/link";
 import { StatusBadge } from "@/components/StatusBadge";
@@ -71,9 +73,10 @@ export function TrendExplorer() {
     return map;
   }, [filteredMetrics]);
 
-  const data = series?.points.map((point) => ({
+  const labels = examLabels(series?.points ?? []);
+  const data = series?.points.map((point, index) => ({
     ...point,
-    when: point.exam_date ?? String(point.year),
+    when: labels[index],
     refBand: point.ref_low != null && point.ref_high != null ? point.ref_high - point.ref_low : null,
   })) || [];
   const numericPoints = series?.points.filter((point) => point.value_numeric != null) || [];
@@ -193,7 +196,7 @@ export function TrendExplorer() {
                     <p>这个指标尚无可信数据。</p>
                   </div>
                 ) : !hasNumericValues ? (
-                  <div className="categorical-trend" aria-label={`${series?.display_name || "分类指标"}历年结果`}>
+                  <div className="categorical-trend" aria-label={`${series?.display_name || "分类指标"}历次结果`}>
                     {series?.points.map((point) => (
                       <div className="categorical-trend-item" key={`${point.report_id}-${point.file_id ?? ""}-${point.year}`}>
                         <span className="mono categorical-trend-year">{point.exam_date ?? point.year}</span>
@@ -214,7 +217,7 @@ export function TrendExplorer() {
                           </linearGradient>
                         </defs>
                         <CartesianGrid stroke="var(--line)" vertical={false} strokeDasharray="3 3" />
-                        <XAxis dataKey="when" tick={{ fill: "var(--muted)", fontSize: 12 }} axisLine={{ stroke: "var(--line)" }} tickLine={false} />
+                        <XAxis dataKey="when" tick={ExamDateTick} height={34} axisLine={{ stroke: "var(--line)" }} tickLine={false} />
                         <YAxis tick={{ fill: "var(--muted)", fontSize: 11.5 }} axisLine={false} tickLine={false} domain={["auto", "auto"]} />
                         <Tooltip
                           contentStyle={{
@@ -225,6 +228,7 @@ export function TrendExplorer() {
                             color: "var(--text)",
                             boxShadow: "var(--shadow)",
                           }}
+                          labelFormatter={(value, items) => items[0]?.payload?.exam_date ?? value}
                           labelStyle={{ color: "var(--muted)", marginBottom: 4 }}
                           formatter={(value, name) => name === "value_numeric" ? [value, series?.display_name] : [value, "参考范围"]}
                         />

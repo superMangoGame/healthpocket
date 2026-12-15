@@ -215,8 +215,8 @@ export class LocalDatabase {
   private createViews(): void {
     const measurement = 'm.id,m.canonical_id,m.raw_name,m.abbreviation,m.value_numeric,m.value_text,m.unit,m.ref_low,m.ref_high,m.ref_text,m.flag,m.status,m.category,m.organ,m.anatomy_id,m.confidence,m.page,m.bbox,m.raw_text'
     const finding = 'f.id,f.title,f.content,f.category,f.organ,f.anatomy_id,f.section,f.source,f.severity,f.page,f.confidence'
-    const report = "'report' AS origin,NULL AS file_id,'exam' AS source_category,NULL AS source_title,r.profile_id,r.year,r.exam_date"
-    const record = "'record' AS origin,{alias}.file_id,c.category AS source_category,c.title AS source_title,c.profile_id,CAST(substr(c.record_date,1,4) AS INTEGER) AS year,c.record_date AS exam_date"
+    const report = "'report' AS origin,NULL AS file_id,'exam' AS source_category,NULL AS source_title,r.profile_id,r.year,r.exam_date,r.created_at AS source_created_at"
+    const record = "'record' AS origin,{alias}.file_id,c.category AS source_category,c.title AS source_title,c.profile_id,CAST(substr(c.record_date,1,4) AS INTEGER) AS year,c.record_date AS exam_date,c.created_at AS source_created_at"
     this.requireDb().run(`
       DROP VIEW IF EXISTS health_measurements; DROP VIEW IF EXISTS health_findings;
       CREATE VIEW health_measurements AS
