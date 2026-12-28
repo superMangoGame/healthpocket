@@ -7,6 +7,7 @@ import { zipSync, strToU8 } from 'fflate'
 import { pipeUIMessageStreamToResponse } from 'ai'
 import { json } from './backend.ts'
 import { HttpError } from './http-error.ts'
+import { chatThreadId } from './chat-history.ts'
 import { LocalDatabase, OWNER_ID } from './database.ts'
 import { RecordStore, MAX_RECORD_FILE_BYTES } from './records.ts'
 import { Aggregation, reportSummary, RULES_VERSION, type DbReport, type DbMeasurement } from './aggregation.ts'
@@ -216,9 +217,9 @@ export class LocalApi {
     if (GARMIN_LANE.test(path) && !this.garminEnabled() && !(path === '/garmin/settings' && req.method === 'GET')) {
       throw new HttpError(403, 'Garmin 同步未开启，请在 Obsidian 设置 → HealthPocket 中启用')
     }
-    // Reads and streaming AI calls answer immediately; Garmin has its own lane;
-    // everything else mutates shared tables and waits its turn.
-    if (req.method === 'GET' || (req.method === 'POST' && ['/ai/chat', '/ai/models', '/ai/test', '/daily/advice', '/ai/advice'].includes(path))) await this.dispatch(req, res, path, query)
+    // Reads, sync cancellation and streaming AI calls answer immediately; Garmin
+    // writes share their own lane; everything else mutates shared tables in turn.
+    if (req.method === 'GET' || (req.method === 'DELETE' && path === '/garmin/sync') || (req.method === 'POST' && ['/ai/chat', '/ai/models', '/ai/test', '/daily/advice', '/ai/advice'].includes(path))) await this.dispatch(req, res, path, query)
     else if (GARMIN_LANE.test(path)) await this.serializeGarmin(() => this.dispatch(req, res, path, query))
     else await this.serializeMutation(`${req.method ?? 'POST'} ${path}`, () => this.dispatch(req, res, path, query))
   }
@@ -265,13 +266,29 @@ export class LocalApi {
       try { await this.ai.test(); return json(res, 200, { ok: true }) }
       catch (error) { throw new HttpError(502, describeModelError(error)) }
     }
+    if (path === '/ai/threads' && method === 'GET') return json(res, 200, this.ai.threads.list(this.profile(query.get('profile_id'))))
+    const threadRoute = /^\/ai\/threads\/([^/]+)$/.exec(path)
+    if (threadRoute && (method === 'GET' || method === 'DELETE')) {
+      const profile = this.profile(query.get('profile_id'))
+      const thread = chatThreadId(threadRoute[1])
+      if (method === 'GET') {
+        const messages = this.ai.threads.messages(profile, thread)
+        if (!messages.length) throw new HttpError(404, '会话不存在或已删除')
+        return json(res, 200, messages)
+      }
+      await this.ai.threads.remove(profile, thread)
+      res.writeHead(204); res.end(); return
+    }
     if (path === '/ai/chat' && method === 'POST') {
       const payload = await readJson(req, 512 * 1024)
       const profile = this.profile(typeof payload.profile_id === 'string' ? payload.profile_id : null)
       const range = payload.garmin_range as { from?: unknown; to?: unknown } | null | undefined
       const isDate = (value: unknown): value is string => typeof value === 'string' && /^\d{4}-\d{2}-\d{2}$/.test(value)
       const garminRange = range && isDate(range.from) && isDate(range.to) ? { from: range.from, to: range.to } : null
-      const stream = await this.ai.chat({ profile_id: profile, messages: payload.messages, garmin_range: garminRange, include_garmin: this.garminEnabled() })
+      const stream = await this.ai.chat({
+        profile_id: profile, thread_id: payload.thread_id === undefined ? undefined : chatThreadId(payload.thread_id),
+        messages: payload.messages, garmin_range: garminRange, include_garmin: this.garminEnabled(),
+      })
       await pipeUIMessageStreamToResponse({ response: res, stream })
       return
     }
@@ -335,10 +352,11 @@ export class LocalApi {
     if (path === '/ai/advice' && method === 'POST') {
       const payload = await readJson(req)
       const profile = this.profile(typeof payload.profile_id === 'string' ? payload.profile_id : null)
-      const garmin = buildDailyInsights(this.db, profile, recentDays(30)).context
-      try { return json(res, 200, await this.ai.adviseCombined(profile, garmin.days_with_data ? garmin : null)) }
+      const garmin = this.garminEnabled() ? buildDailyInsights(this.db, profile, recentDays(30)).context : null
+      try { return json(res, 200, await this.ai.adviseCombined(profile, garmin?.days_with_data ? garmin : null)) }
       catch (error) { throw new HttpError(502, describeModelError(error)) }
     }
+    if (path === '/garmin/sync' && method === 'DELETE') return json(res, 200, this.garmin.cancelSync())
     if (path === '/garmin/sync' && method === 'POST') {
       const payload = await readJson(req)
       const { month, from, to } = payload
@@ -467,6 +485,7 @@ export class LocalApi {
     if (path === '/data' && method === 'DELETE') {
       const reports = this.db.rows<DbReport>('SELECT * FROM reports')
       this.removeReports(reports); this.db.run('DELETE FROM ai_insights'); this.db.run('DELETE FROM garmin_daily'); this.db.run('DELETE FROM garmin_activities')
+      this.db.run('DELETE FROM ai_chat_turns')
       const recordFiles = this.records.clearAll()
       this.db.run('UPDATE garmin_settings SET last_sync_at=NULL,last_sync_error=NULL,updated_at=:now', { now: now() }); await this.db.persist()
       for (const report of reports) await removeFile(this.filePath(report))

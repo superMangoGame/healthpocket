@@ -178,6 +178,11 @@ export class LocalDatabase {
       CREATE TABLE IF NOT EXISTS findings (id TEXT PRIMARY KEY, owner_id TEXT NOT NULL, report_id TEXT NOT NULL, title TEXT NOT NULL, content TEXT NOT NULL, category TEXT NOT NULL, organ TEXT, anatomy_id TEXT, section TEXT, source TEXT, severity TEXT NOT NULL, page INTEGER NOT NULL, confidence REAL NOT NULL, FOREIGN KEY(report_id) REFERENCES reports(id) ON DELETE CASCADE);
       CREATE TABLE IF NOT EXISTS metric_definitions (canonical_id TEXT PRIMARY KEY, owner_id TEXT NOT NULL, display_name TEXT NOT NULL, abbreviation TEXT, aliases TEXT NOT NULL, value_type TEXT NOT NULL, canonical_unit TEXT, category TEXT NOT NULL, organ TEXT);
       CREATE TABLE IF NOT EXISTS ai_settings (id TEXT PRIMARY KEY, owner_id TEXT NOT NULL, provider TEXT NOT NULL, name TEXT NOT NULL, base_url TEXT NOT NULL, model TEXT NOT NULL, enabled INTEGER NOT NULL DEFAULT 0, created_at TEXT NOT NULL, updated_at TEXT NOT NULL);
+      CREATE TABLE IF NOT EXISTS ai_chat_turns (
+        id TEXT PRIMARY KEY, profile_id TEXT NOT NULL REFERENCES profiles(id) ON DELETE CASCADE,
+        thread_id TEXT NOT NULL, title TEXT NOT NULL, question_json TEXT NOT NULL, answer_json TEXT, created_at TEXT NOT NULL
+      );
+      CREATE INDEX IF NOT EXISTS ix_ai_chat_thread ON ai_chat_turns(profile_id,thread_id);
       CREATE TABLE IF NOT EXISTS ai_insights (id TEXT PRIMARY KEY, owner_id TEXT NOT NULL, profile_id TEXT NOT NULL, dimension TEXT NOT NULL, year_from INTEGER, year_to INTEGER, question TEXT, model TEXT NOT NULL, summary TEXT NOT NULL, content_json TEXT NOT NULL, evidence_json TEXT NOT NULL, data_fingerprint TEXT NOT NULL, created_at TEXT NOT NULL, FOREIGN KEY(profile_id) REFERENCES profiles(id) ON DELETE CASCADE);
       CREATE TABLE IF NOT EXISTS garmin_settings (id TEXT PRIMARY KEY, owner_id TEXT NOT NULL, email TEXT NOT NULL, region TEXT NOT NULL, profile_id TEXT NOT NULL, authenticated INTEGER NOT NULL DEFAULT 0, display_name TEXT, last_sync_at TEXT, last_sync_error TEXT, created_at TEXT NOT NULL, updated_at TEXT NOT NULL, FOREIGN KEY(profile_id) REFERENCES profiles(id));
       CREATE TABLE IF NOT EXISTS garmin_daily (profile_id TEXT NOT NULL, date TEXT NOT NULL, steps INTEGER, distance_m REAL, active_calories REAL, total_calories REAL, resting_hr REAL, min_hr REAL, max_hr REAL, average_stress REAL, max_stress REAL, body_battery REAL, body_battery_low REAL, body_battery_high REAL, spo2_avg REAL, spo2_low REAL, respiration_avg REAL, respiration_sleep REAL, intensity_minutes REAL, sleep_seconds REAL, deep_sleep_seconds REAL, light_sleep_seconds REAL, rem_sleep_seconds REAL, awake_sleep_seconds REAL, sleep_score REAL, hrv_last_night REAL, hrv_weekly_avg REAL, hrv_5min_high REAL, hrv_status TEXT, training_status TEXT, training_readiness REAL, vo2_max REAL, fitness_age REAL, raw_json TEXT NOT NULL, fetched_at TEXT NOT NULL, PRIMARY KEY(profile_id,date), FOREIGN KEY(profile_id) REFERENCES profiles(id) ON DELETE CASCADE);
@@ -197,7 +202,9 @@ export class LocalDatabase {
     const additions: Array<[string, string]> = [['measurements', 'anatomy_id'], ['findings', 'anatomy_id'], ['findings', 'section'], ['findings', 'source'],
       // 病历附件的识别状态与识别出的文字。
       ['record_files', 'text'], ['record_files', 'parse_status'], ['record_files', 'parse_method'], ['record_files', 'parse_error'], ['record_files', 'parsed_at'],
-      ['record_files', 'parser_version'], ['record_files', 'has_readable INTEGER NOT NULL DEFAULT 0']]
+      ['record_files', 'parser_version'], ['record_files', 'has_readable INTEGER NOT NULL DEFAULT 0'],
+      // Garmin 每日中等/高强度活动分钟拆分，旧库从 raw_json 自动补回。
+      ['garmin_daily', 'moderate_intensity_minutes REAL'], ['garmin_daily', 'vigorous_intensity_minutes REAL']]
     for (const [table, definition] of additions) {
       const [column] = definition.split(' ')
       if (!this.rows<{ name: string }>(`PRAGMA table_info(${table})`).some((item) => item.name === column)) this.run(`ALTER TABLE ${table} ADD COLUMN ${definition.includes(' ') ? definition : `${definition} TEXT`}`)

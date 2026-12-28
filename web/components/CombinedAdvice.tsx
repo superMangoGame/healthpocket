@@ -1,6 +1,6 @@
 "use client";
 
-import { ArrowClockwise, Sparkle } from "@phosphor-icons/react";
+import { ArrowClockwise, CaretDown, Sparkle } from "@phosphor-icons/react";
 import { useEffect, useState } from "react";
 import { AdviceContent } from "@/components/AdviceContent";
 import { apiFetch, withProfile } from "@/lib/api";
@@ -35,16 +35,23 @@ export function CombinedAdvice({ profileId }: { profileId: string | null }) {
   };
 
   return (
-    <section className="gd-advice combined-advice">
-      <div className="gd-advice-head">
-        <h3><Sparkle weight="fill" />AI 综合建议</h3>
-        <button type="button" className="button" disabled={running} onClick={() => void generate()}>
-          <ArrowClockwise className={running ? "batch-spinner" : ""} />{running ? "分析中…" : advice ? "重新分析" : "生成建议"}
-        </button>
+    <details className="combined-advice">
+      <summary className="combined-toggle">
+        <Sparkle weight="fill" />AI 综合建议
+        <small>{running ? "分析中…" : error ? "请展开查看" : advice ? new Date(advice.created_at).toLocaleDateString("zh-CN") : "按需生成"}</small>
+        <CaretDown className="advice-caret" aria-hidden="true" />
+      </summary>
+      <div className="combined-body">
+        <div className="gd-advice-head">
+          <p className="gd-advice-hint">结合健康档案和最近 30 天已同步的 Garmin 数据。</p>
+          <button type="button" className="button" disabled={running} onClick={() => void generate()}>
+            <ArrowClockwise className={running ? "batch-spinner" : ""} />{running ? "分析中…" : advice ? "重新分析" : "生成建议"}
+          </button>
+        </div>
+        {error && <p className="gd-advice-error">{error}</p>}
+        {running && <p className="gd-advice-hint">正在结合体检报告和最近 30 天的 Garmin 数据生成建议，约需 20–60 秒…</p>}
+        {advice && <AdviceContent key={advice.id} advice={advice} collapsible />}
       </div>
-      {error && <p className="gd-advice-error">{error}</p>}
-      {running && <p className="gd-advice-hint">正在结合体检报告和最近 30 天的 Garmin 数据生成建议，约需 20–60 秒…</p>}
-      {advice && <AdviceContent key={advice.id} advice={advice} collapsible />}
-    </section>
+    </details>
   );
 }

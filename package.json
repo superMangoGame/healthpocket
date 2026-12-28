@@ -1,6 +1,6 @@
 {
   "name": "healthpocket-obsidian",
-  "version": "0.6.1",
+  "version": "0.7.0",
   "description": "本地优先的 Obsidian 体检报告管理插件",
   "private": true,
   "type": "module",
@@ -33,7 +33,7 @@
     "build:app": "bash scripts/build-plugin-app.sh",
     "build:all": "npm run build",
     "typecheck": "tsc -p tsconfig.obsidian.json",
-    "test": "npm run typecheck && node --experimental-strip-types scripts/test-chat-history.mjs && node scripts/test-runtime.mjs && node scripts/test-renderer-transport.mjs",
+    "test": "npm run typecheck && node scripts/test-runtime.mjs && node scripts/test-renderer-transport.mjs",
     "test:standalone": "node scripts/standalone-smoke.mjs",
     "package": "npm run build && npm test && npm run test:standalone && node scripts/package-release.mjs",
     "release": "node scripts/publish-release.mjs"

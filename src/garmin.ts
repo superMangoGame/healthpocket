@@ -46,12 +46,14 @@ const INITIAL_HISTORY_DAYS = 30
 /** Garmin rejects some metric endpoints when the inclusive range exceeds 28 days. */
 const METRIC_RANGE_DAYS = 14
 const OVERLAP_DAYS = 2
-/** Days fetched at once. Each day is three requests, so this is six in flight. */
-const DAILY_CONCURRENCY = 2
-/** The longest range one sync accepts: three years of daily history. */
-const MAX_SYNC_DAYS = 1096
+/** Days fetched at once: strictly one day at a time so progress and saves advance day by day. */
+const DAILY_CONCURRENCY = 1
+/** Persist the in-memory SQLite snapshot to disk every N synced days (plus on window end, stop, or error). */
+const PERSIST_EVERY_DAYS = 5
+/** The longest range one sync accepts: three years of daily history (including leap years). */
+const MAX_SYNC_DAYS = 1097
 /** Waits before retrying a request Garmin answered with 429. */
-const RATE_LIMIT_RETRY_MS = [5_000, 20_000]
+const RATE_LIMIT_RETRY_MS = [5_000, 20_000, 45_000]
 const ACTIVITY_PAGE_SIZE = 100
 const MAX_ACTIVITY_PAGES = 100
 /** How long a login may sit on Garmin's verification-code step before it is dropped. */
@@ -915,6 +917,7 @@ interface GarminSyncResult extends JsonRecord {
   from: string | null
   to: string | null
   finished_at: string
+  stopped?: boolean
 }
 
 interface GarminDailyColumns extends JsonRecord {
@@ -936,6 +939,8 @@ interface GarminDailyColumns extends JsonRecord {
   respiration_avg: number | null
   respiration_sleep: number | null
   intensity_minutes: number | null
+  moderate_intensity_minutes: number | null
+  vigorous_intensity_minutes: number | null
   sleep_seconds: number | null
   deep_sleep_seconds: number | null
   light_sleep_seconds: number | null
@@ -969,8 +974,10 @@ interface GarminActivityRow extends JsonRecord {
 
 export class GarminService {
   private syncing = false
+  private cancelling = false
+  private syncAbort: AbortController | null = null
   /** Days fetched so far by the running sync, for the page's progress line. */
-  private progress: { done: number; total: number } | null = null
+  private progress: { done: number; total: number; current_date: string | null } | null = null
   /** What the last successful sync saved; a background sync reports through it. */
   private lastResult: GarminSyncResult | null = null
   /** A login parked on Garmin's verification-code step, waiting for the user. */
@@ -1019,6 +1026,9 @@ export class GarminService {
   }
 
   dispose(): void {
+    this.syncAbort?.abort()
+    this.syncAbort = null
+    this.cancelling = false
     this.unwatchRequests?.()
     this.unwatchRequests = null
     this.pendingMfa?.challenge.cancel?.()
@@ -1133,10 +1143,10 @@ export class GarminService {
     const row = this.db.one<GarminSettingsRow>('SELECT email,region,profile_id,authenticated,display_name,last_sync_at,last_sync_error,updated_at FROM garmin_settings WHERE id=:id', { id: SETTINGS_ID })
     if (!row) return {
       email: '', region: 'global', profile_id: null, authenticated: false, display_name: null,
-      last_sync_at: null, last_sync_error: null, syncing: this.syncing, updated_at: null,
+      last_sync_at: null, last_sync_error: null, syncing: this.syncing, cancelling: this.cancelling, updated_at: null,
       mfa: this.pendingMfaInfo(), running: this.running(), sync_progress: this.progress, last_sync_result: this.lastResult,
     }
-    return { ...row, authenticated: Boolean(row.authenticated && this.secrets.get(TOKENS_SECRET)), syncing: this.syncing, mfa: this.pendingMfaInfo(), running: this.running(),
+    return { ...row, authenticated: Boolean(row.authenticated && this.secrets.get(TOKENS_SECRET)), syncing: this.syncing, cancelling: this.cancelling, mfa: this.pendingMfaInfo(), running: this.running(),
       sync_progress: this.progress ? { ...this.progress } : null, last_sync_result: this.lastResult }
   }
 
@@ -1300,53 +1310,90 @@ export class GarminService {
   }
 
   /**
-   * Starts a sync and returns at once. A year of history takes minutes, far
-   * longer than the request lane or the page's own timeout should wait; the page
-   * follows `settings().sync_progress` instead and reads the outcome from
-   * `last_sync_result` / `last_sync_error` once `syncing` turns false.
+   * Starts a sync and returns at once. A year or three years of history runs as
+   * a background day-by-day task so it never blocks the request lane or times
+   * out the UI; the page follows `settings().sync_progress` instead and reads
+   * the outcome from `last_sync_result` / `last_sync_error` once `syncing`
+   * turns false.
    */
   startSync(profileId: string, range: GarminSyncRange = {}): JsonRecord {
     const settings = this.prepareSync(profileId, range)
     this.syncing = true
+    this.cancelling = false
     this.lastResult = null
     void this.runSync(profileId, settings, range)
       .catch(() => { /* Recorded in last_sync_error and the diagnostics log. */ })
-      .finally(() => { this.syncing = false; this.progress = null })
+      .finally(() => { this.syncing = false; this.cancelling = false; this.progress = null })
+    return this.settings()
+  }
+
+  /** Requests the running sync to stop after the current day finishes, keeping everything already saved. */
+  cancelSync(): JsonRecord {
+    if (this.syncing && this.syncAbort && !this.syncAbort.signal.aborted) {
+      this.cancelling = true
+      this.syncAbort.abort()
+      if (this.active) { this.active.stage = '正在停止同步…'; this.active.stageAt = Date.now() }
+    }
     return this.settings()
   }
 
   private async runSync(profileId: string, settings: GarminSettingsRow, range: GarminSyncRange): Promise<JsonRecord> {
     return this.tracked('同步数据', async (stage) => {
+      const abort = new AbortController()
+      this.syncAbort = abort
+      this.cancelling = false
       let saved = 0
-      let started = 0
       let planned = 0
+      let firstSaved: string | null = null
+      let lastSaved: string | null = null
+      let dirtySincePersist = 0
+      let client: GarminClientLike | null = null
       try {
         stage('读取已保存的登录状态')
-        const client = await this.authenticatedClient(settings)
+        client = await this.authenticatedClient(settings)
+        if (abort.signal.aborted) throw new SyncCancelledError()
         const dates = this.planSync(profileId, range, localDate(new Date()))
         planned = dates.length
-        this.progress = { done: 0, total: dates.length }
+        this.progress = { done: 0, total: dates.length, current_date: dates[0] ?? null }
         const extrasDate = dates.at(-1)
-        // Each window is written and saved before the next one starts, so a rate
-        // limit on day 200 of a year keeps the days already fetched, and running
-        // the same range again only asks Garmin for what is still missing.
+        // Walk each window sequentially, one day at a time, saving every day as
+        // soon as it finishes. Progress ticks up day by day, stopping or a
+        // failure on day 200 preserves days 1–199, and resuming only fetches
+        // what is still missing.
         for (const window of metricWindows(dates)) {
-          const daily = await this.fetchDaily(client, window, extrasDate, (date) => stage(`拉取日常数据 ${++started}/${dates.length} · ${date}`))
-          const timestamp = new Date().toISOString()
-          this.db.transaction(() => { for (const item of daily) this.upsertDaily(profileId, item, timestamp) })
-          await this.db.persist()
-          saved += daily.length
-          if (this.progress) this.progress.done = saved
+          if (abort.signal.aborted) throw new SyncCancelledError()
+          await this.fetchDailyWindow(client, window, extrasDate, abort.signal, (date) => {
+            this.progress = { done: saved, total: dates.length, current_date: date }
+            stage(`逐日拉取 ${date}`)
+          }, async (item) => {
+            const timestamp = new Date().toISOString()
+            this.db.transaction(() => this.upsertDaily(profileId, item, timestamp))
+            saved += 1
+            dirtySincePersist += 1
+            if (!firstSaved) firstSaved = item.date
+            lastSaved = item.date
+            this.progress = { done: saved, total: dates.length, current_date: item.date }
+            if (dirtySincePersist >= PERSIST_EVERY_DAYS) {
+              await this.db.persist()
+              dirtySincePersist = 0
+            }
+          })
+          if (dirtySincePersist > 0) {
+            await this.db.persist()
+            dirtySincePersist = 0
+          }
         }
+        if (abort.signal.aborted) throw new SyncCancelledError()
+        if (this.progress) this.progress = { done: saved, total: dates.length, current_date: null }
         stage('拉取运动记录')
-        const activities = await this.fetchActivities(client, profileId)
+        const activities = await this.fetchActivities(client, profileId, abort.signal)
         stage('写入本地数据库')
         const timestamp = new Date().toISOString()
         this.db.transaction(() => {
           this.repairStoredHrv(profileId)
           for (const activity of activities) this.upsertActivity(profileId, activity, timestamp)
           this.db.run(`UPDATE garmin_settings SET authenticated=1,display_name=:display,last_sync_at=:now,last_sync_error=NULL,updated_at=:now WHERE id=:id`,
-            { id: SETTINGS_ID, display: displayNameOrNull(client.getDisplayName()) ?? settings.display_name, now: timestamp })
+            { id: SETTINGS_ID, display: displayNameOrNull(client!.getDisplayName()) ?? settings.display_name, now: timestamp })
         })
         const tokens = client.getTokens()
         if (tokens) this.secrets.set(TOKENS_SECRET, JSON.stringify(tokens))
@@ -1354,11 +1401,26 @@ export class GarminService {
         this.lastResult = { synced_days: saved, synced_activities: activities.length, from: dates[0] ?? null, to: dates.at(-1) ?? null, finished_at: timestamp }
         return { ...this.dashboard(profileId), ...this.lastResult }
       } catch (error) {
+        if (error instanceof SyncCancelledError || abort.signal.aborted) {
+          const timestamp = new Date().toISOString()
+          this.db.transaction(() => {
+            if (saved > 0) this.repairStoredHrv(profileId)
+            this.db.run(`UPDATE garmin_settings SET last_sync_at=COALESCE(:synced,last_sync_at),last_sync_error=NULL,updated_at=:now WHERE id=:id`,
+              { id: SETTINGS_ID, synced: saved > 0 ? timestamp : null, now: timestamp })
+          })
+          const tokens = client?.getTokens()
+          if (tokens) this.secrets.set(TOKENS_SECRET, JSON.stringify(tokens))
+          await this.db.persist()
+          this.lastResult = { synced_days: saved, synced_activities: 0, from: firstSaved, to: lastSaved, finished_at: timestamp, stopped: true }
+          return { ...this.dashboard(profileId), ...this.lastResult }
+        }
         let failure = garminFailure(error, 'Garmin 同步失败')
         if (saved > 0) failure = new GarminActionError(`${failure.message}（已保存 ${saved}/${planned} 天，再次同步会从中断处继续）`.slice(0, 500), failure.stage, failure.hint, { cause: error })
         this.db.run('UPDATE garmin_settings SET last_sync_error=:error,updated_at=:now WHERE id=:id', { id: SETTINGS_ID, error: failure.message.slice(0, 500), now: new Date().toISOString() })
         await this.db.persist()
         throw failure
+      } finally {
+        if (this.syncAbort === abort) { this.syncAbort = null; this.cancelling = false }
       }
     })
   }
@@ -1395,11 +1457,11 @@ export class GarminService {
     // outer wrapper, leaving the columns empty. Recover those snapshots on read
     // so historical months appear immediately after upgrading; only the rows
     // still missing HRV pay for parsing their snapshot.
-    const recovered = new Map<string, Pick<GarminDailyColumns, 'hrv_last_night' | 'hrv_weekly_avg' | 'hrv_5min_high' | 'hrv_status'>>()
+    const recoveredHrv = new Map<string, Pick<GarminDailyColumns, 'hrv_last_night' | 'hrv_weekly_avg' | 'hrv_5min_high' | 'hrv_status'>>()
     for (const row of this.db.rows<{ date: string; raw_json: string }>(`SELECT date,raw_json FROM garmin_daily WHERE ${where} AND hrv_last_night IS NULL AND hrv_weekly_avg IS NULL`, params)) {
       try {
         const hrv = hrvSummaryFromRaw(JSON.parse(row.raw_json))
-        recovered.set(row.date, {
+        recoveredHrv.set(row.date, {
           hrv_last_night: nullableNumber(hrv.lastNightAvg ?? hrv.lastNight),
           hrv_weekly_avg: nullableNumber(hrv.weeklyAvg),
           hrv_5min_high: nullableNumber(hrv.lastNight5MinHigh),
@@ -1407,8 +1469,19 @@ export class GarminService {
         })
       } catch { /* Keep a malformed historical snapshot untouched. */ }
     }
-    const withHrv = (row: GarminDailyColumns) => { const hrv = recovered.get(row.date); return hrv ? { ...row, ...hrv } : row }
-    const trends = rows.map(withHrv)
+    const recoveredIntensity = new Map<string, Pick<GarminDailyColumns, 'moderate_intensity_minutes' | 'vigorous_intensity_minutes'>>()
+    for (const row of this.db.rows<{ date: string; raw_json: string }>(`SELECT date,raw_json FROM garmin_daily WHERE ${where} AND intensity_minutes IS NOT NULL AND moderate_intensity_minutes IS NULL AND vigorous_intensity_minutes IS NULL`, params)) {
+      try {
+        const { moderate, vigorous } = intensityFromRaw(JSON.parse(row.raw_json))
+        if (moderate !== null || vigorous !== null) recoveredIntensity.set(row.date, { moderate_intensity_minutes: moderate, vigorous_intensity_minutes: vigorous })
+      } catch { /* Keep a malformed historical snapshot untouched. */ }
+    }
+    const enrich = (row: GarminDailyColumns) => {
+      const hrv = recoveredHrv.get(row.date)
+      const intensity = recoveredIntensity.get(row.date)
+      return hrv || intensity ? { ...row, ...hrv, ...intensity } : row
+    }
+    const trends = rows.map(enrich)
     const activities = this.db.rows<GarminActivityRow>(`SELECT activity_id,date,type,name,duration_seconds,distance_m,calories,average_hr,max_hr,elevation_gain,training_effect,anaerobic_training_effect
       FROM garmin_activities WHERE ${where} ORDER BY date`, params)
     const byDate = new Map<string, { date: string; count: number; duration_seconds: number }>()
@@ -1429,7 +1502,7 @@ export class GarminService {
       last_sync_at: settings.last_sync_at ?? null,
       last_sync_error: settings.last_sync_error ?? null,
       syncing: this.syncing,
-      latest: latestRow ? trends.find((row) => row.date === latestRow.date) ?? withHrv(latestRow) : null,
+      latest: latestRow ? trends.find((row) => row.date === latestRow.date) ?? enrich(latestRow) : null,
       trends,
       activities: activities.slice().reverse(),
       activity_summary: {
@@ -1459,37 +1532,66 @@ export class GarminService {
 
   /**
    * Fetches one window of days, all within {@link METRIC_RANGE_DAYS} of each
-   * other so the range endpoints cover it in one call. Days run
-   * {@link DAILY_CONCURRENCY} at a time: much faster than one by one on a year
-   * of history, still gentle on Garmin's per-IP limit.
+   * other so the range endpoints cover it in one call. Days run strictly one by
+   * one ({@link DAILY_CONCURRENCY} = 1) and are handed to `onSaved` immediately
+   * so each day is stored and reported before the next day starts.
    */
-  private async fetchDaily(client: GarminClientLike, dates: string[], extrasDate: string | undefined, onDay: (date: string) => void): Promise<Array<{ date: string; raw: JsonRecord }>> {
+  private async fetchDailyWindow(
+    client: GarminClientLike,
+    dates: string[],
+    extrasDate: string | undefined,
+    signal: AbortSignal,
+    onDay: (date: string) => void,
+    onSaved: (item: { date: string; raw: JsonRecord }) => Promise<void>,
+  ): Promise<void> {
     const first = dates[0]!
     const last = dates.at(-1)!
-    const [vo2, steps] = await Promise.all([
-      safeFetch(() => client.getVo2Max(first, last), [] as Vo2MaxMetric[]),
-      safeFetch(() => client.getDailySteps(first, last), [] as JsonRecord[]),
+    const [vo2Raw, stepsRaw] = await Promise.all([
+      safeFetch(() => client.getVo2Max(first, last), [] as Vo2MaxMetric[], signal),
+      safeFetch(() => client.getDailySteps(first, last), [] as JsonRecord[], signal),
     ])
+    const vo2 = Array.isArray(vo2Raw) ? vo2Raw : []
+    const steps = Array.isArray(stepsRaw) ? stepsRaw : []
     const vo2ByDate = new Map(vo2.map((item) => [item.calendarDate, item]))
     const stepsByDate = new Map(steps.map((item) => [String(item.calendarDate ?? item.date ?? ''), item]))
     const fetchDay = async (date: string): Promise<{ date: string; raw: JsonRecord }> => {
+      if (signal.aborted) throw new SyncCancelledError()
       onDay(date)
       const core = await Promise.all([
-        safeFetch(() => client.getDailySummary(date), null),
-        safeFetch(() => client.getSleepData(date), null),
-        safeFetch(() => client.getHrvSummary(date), null),
+        safeFetch(() => client.getDailySummary(date), null, signal),
+        safeFetch(() => client.getSleepData(date), null, signal),
+        safeFetch(() => client.getHrvSummary(date), null, signal),
       ])
-      const extras = date === extrasDate ? await Promise.all([
-        safeFetch(() => client.getDailyHeartRate(date), null), safeFetch(() => client.getDailyStress(date), null),
-        safeFetch(() => client.getBodyBatteryDaily(date), []), safeFetch(() => client.getBodyBatteryEvents(date), null),
-        safeFetch(() => client.getTrainingStatus(date), null), safeFetch(() => client.getTrainingReadiness(date), null),
-        safeFetch(() => client.getDailyRespiration(date), null), safeFetch(() => client.getDailySpO2(date), null),
-        safeFetch(() => client.getDailyIntensityMinutes(date), []), safeFetch(() => client.getFloors(date), null),
-        safeFetch(() => client.getRacePredictions(), null), safeFetch(() => client.getHillScore(addDays(date, -(METRIC_RANGE_DAYS - 1)), date), []),
-        safeFetch(() => client.getEnduranceScore(addDays(date, -(METRIC_RANGE_DAYS - 1)), date), []),
-      ]) : [null, null, [], null, null, null, null, null, [], null, null, [], []]
+      let extras: unknown[] = [null, null, [], null, null, null, null, null, [], null, null, [], []]
+      if (date === extrasDate) {
+        // Fetch optional extras in small waves instead of 13 at once to stay gentle on Garmin's rate limit.
+        const wave1 = await Promise.all([
+          safeFetch(() => client.getDailyHeartRate(date), null, signal),
+          safeFetch(() => client.getDailyStress(date), null, signal),
+          safeFetch(() => client.getBodyBatteryDaily(date), [], signal),
+        ])
+        const wave2 = await Promise.all([
+          safeFetch(() => client.getBodyBatteryEvents(date), null, signal),
+          safeFetch(() => client.getTrainingStatus(date), null, signal),
+          safeFetch(() => client.getTrainingReadiness(date), null, signal),
+        ])
+        const wave3 = await Promise.all([
+          safeFetch(() => client.getDailyRespiration(date), null, signal),
+          safeFetch(() => client.getDailySpO2(date), null, signal),
+          safeFetch(() => client.getDailyIntensityMinutes(date), [], signal),
+        ])
+        const wave4 = await Promise.all([
+          safeFetch(() => client.getFloors(date), null, signal),
+          safeFetch(() => client.getRacePredictions(), null, signal),
+          safeFetch(() => client.getHillScore(addDays(date, -(METRIC_RANGE_DAYS - 1)), date), [], signal),
+          safeFetch(() => client.getEnduranceScore(addDays(date, -(METRIC_RANGE_DAYS - 1)), date), [], signal),
+        ])
+        extras = [...wave1, ...wave2, ...wave3, ...wave4]
+      }
       // Fitness age is an extra the client package does not cover; a failure there must not fail the sync.
-      const fitnessAge = date === extrasDate && client.getFitnessAge ? await client.getFitnessAge(date).catch(() => null) : null
+      const fitnessAge = date === extrasDate && client.getFitnessAge && !signal.aborted
+        ? await client.getFitnessAge(date).catch(() => null)
+        : null
       return { date, raw: slimSnapshot({
         daily_summary: core[0], sleep: core[1], hrv: core[2], vo2_max: vo2ByDate.get(date) ?? null, steps: stepsByDate.get(date) ?? null,
         heart_rate: extras[0], stress: extras[1], body_battery: extras[2], body_battery_events: extras[3],
@@ -1498,11 +1600,11 @@ export class GarminService {
         fitness_age: fitnessAge,
       }) }
     }
-    const result: Array<{ date: string; raw: JsonRecord }> = []
     for (let offset = 0; offset < dates.length; offset += DAILY_CONCURRENCY) {
-      result.push(...await Promise.all(dates.slice(offset, offset + DAILY_CONCURRENCY).map(fetchDay)))
+      if (signal.aborted) throw new SyncCancelledError()
+      const batch = await Promise.all(dates.slice(offset, offset + DAILY_CONCURRENCY).map(fetchDay))
+      for (const item of batch) await onSaved(item)
     }
-    return result
   }
 
   /**
@@ -1525,12 +1627,12 @@ export class GarminService {
     return fat.length
   }
 
-  private async fetchActivities(client: GarminClientLike, profileId: string): Promise<ConnectActivitySummary[]> {
+  private async fetchActivities(client: GarminClientLike, profileId: string, signal?: AbortSignal): Promise<ConnectActivitySummary[]> {
     const existing = new Set(this.db.rows<{ activity_id: string }>('SELECT activity_id FROM garmin_activities WHERE profile_id=:profile', { profile: profileId }).map((item) => item.activity_id))
     const result: ConnectActivitySummary[] = []
     for (let page = 0; page < MAX_ACTIVITY_PAGES; page++) {
-      const batch = await client.getActivities(page * ACTIVITY_PAGE_SIZE, ACTIVITY_PAGE_SIZE)
-      if (!batch.length) break
+      const batch = await safeFetch(() => client.getActivities(page * ACTIVITY_PAGE_SIZE, ACTIVITY_PAGE_SIZE), [] as ConnectActivitySummary[], signal)
+      if (!Array.isArray(batch) || !batch.length) break
       result.push(...batch)
       if (batch.some((item) => existing.has(String(item.activityId))) || batch.length < ACTIVITY_PAGE_SIZE) break
     }
@@ -1550,34 +1652,35 @@ export class GarminService {
     const training = asObject(item.raw.training_status) as Partial<TrainingStatus>
     const fitnessAge = asObject(item.raw.fitness_age)
     const battery = Array.isArray(item.raw.body_battery) ? item.raw.body_battery as BodyBatteryDay[] : []
-    const intensity = Array.isArray(item.raw.intensity_minutes) ? item.raw.intensity_minutes as DailyIntensityMinutes[] : []
-    const totalIntensity = intensity.reduce((sum, value) => sum + numberOr(value.moderateIntensityMinutes, 0) + numberOr(value.vigorousIntensityMinutes, 0) * 2, 0)
+    const { moderate: moderateIntensity, vigorous: vigorousIntensity } = intensityFromRaw(item.raw)
+    const totalIntensity = moderateIntensity === null && vigorousIntensity === null ? null : numberOr(moderateIntensity, 0) + numberOr(vigorousIntensity, 0) * 2
     const values = {
       profile: profileId, date: item.date, steps: nullableNumber(summary.totalSteps), distance: nullableNumber(summary.totalDistanceMeters),
-      active_calories: nullableNumber(summary.activeKilocalories), total_calories: nullableNumber(summary.totalKilocalories ?? (numberOr(summary.activeKilocalories, 0) + numberOr(summary.bmrKilocalories, 0))),
+      active_calories: nullableNumber(summary.activeKilocalories), total_calories: nullableNumber(summary.totalKilocalories ?? (summary.activeKilocalories == null && summary.bmrKilocalories == null ? null : numberOr(summary.activeKilocalories, 0) + numberOr(summary.bmrKilocalories, 0))),
       resting_hr: nullableNumber(heart.restingHeartRate ?? summary.restingHeartRate), min_hr: nullableNumber(heart.minHeartRate ?? summary.minAvgHeartRate), max_hr: nullableNumber(heart.maxHeartRate ?? summary.maxHeartRate),
       avg_stress: nullableNumber(stress.avgStressLevel ?? summary.averageStressLevel), max_stress: nullableNumber(stress.maxStressLevel ?? summary.maxStressLevel),
       battery: nullableNumber(summary.bodyBatteryMostRecentValue ?? battery.at(-1)?.bodyBatteryStatList?.at(-1)?.bodyBatteryLevel),
       battery_low: nullableNumber(summary.bodyBatteryLowestValue), battery_high: nullableNumber(summary.bodyBatteryHighestValue),
       spo2_avg: nullableNumber(spo2.averageSpO2 ?? summary.averageSpo2 ?? sleep.averageSpO2Value), spo2_low: nullableNumber(spo2.lowestSpO2 ?? summary.lowestSpo2 ?? sleep.lowestSpO2Value),
       respiration: nullableNumber(respiration.avgWakingRespirationValue), respiration_sleep: nullableNumber(respiration.avgSleepRespirationValue ?? sleep.averageRespirationValue),
-      intensity: intensity.length ? totalIntensity : summary.moderateIntensityMinutes == null && summary.vigorousIntensityMinutes == null ? null : numberOr(summary.moderateIntensityMinutes, 0) + numberOr(summary.vigorousIntensityMinutes, 0) * 2,
+      intensity: totalIntensity, moderate_intensity: moderateIntensity, vigorous_intensity: vigorousIntensity,
       sleep: nullableNumber(sleep.sleepTimeSeconds), deep: nullableNumber(sleep.deepSleepSeconds), light: nullableNumber(sleep.lightSleepSeconds), rem: nullableNumber(sleep.remSleepSeconds), awake: nullableNumber(sleep.awakeSleepSeconds),
       sleep_score: nullableNumber(sleep.sleepScores?.overall?.value), hrv_last: nullableNumber(hrv.lastNightAvg ?? hrv.lastNight), hrv_weekly: nullableNumber(hrv.weeklyAvg), hrv_high: nullableNumber(hrv.lastNight5MinHigh), hrv_status: textOrNull(hrv.status),
       training_status: textOrNull(training.trainingStatusMessage), readiness: nullableNumber(readiness.score), vo2: nullableNumber(vo2.vo2MaxPreciseValue ?? vo2.vo2MaxRunning), fitness_age: nullableNumber(fitnessAge.fitnessAge ?? vo2.fitnessAge ?? training.latestFitnessAge ?? training.fitnessAge),
       raw: JSON.stringify(item.raw), fetched: fetchedAt,
     }
     this.db.run(`INSERT INTO garmin_daily (profile_id,date,steps,distance_m,active_calories,total_calories,resting_hr,min_hr,max_hr,average_stress,max_stress,
-      body_battery,body_battery_low,body_battery_high,spo2_avg,spo2_low,respiration_avg,respiration_sleep,intensity_minutes,
+      body_battery,body_battery_low,body_battery_high,spo2_avg,spo2_low,respiration_avg,respiration_sleep,intensity_minutes,moderate_intensity_minutes,vigorous_intensity_minutes,
       sleep_seconds,deep_sleep_seconds,light_sleep_seconds,rem_sleep_seconds,awake_sleep_seconds,sleep_score,
       hrv_last_night,hrv_weekly_avg,hrv_5min_high,hrv_status,training_status,training_readiness,vo2_max,fitness_age,raw_json,fetched_at)
       VALUES (:profile,:date,:steps,:distance,:active_calories,:total_calories,:resting_hr,:min_hr,:max_hr,:avg_stress,:max_stress,
-        :battery,:battery_low,:battery_high,:spo2_avg,:spo2_low,:respiration,:respiration_sleep,:intensity,
+        :battery,:battery_low,:battery_high,:spo2_avg,:spo2_low,:respiration,:respiration_sleep,:intensity,:moderate_intensity,:vigorous_intensity,
         :sleep,:deep,:light,:rem,:awake,:sleep_score,:hrv_last,:hrv_weekly,:hrv_high,:hrv_status,:training_status,:readiness,:vo2,:fitness_age,:raw,:fetched)
       ON CONFLICT(profile_id,date) DO UPDATE SET steps=COALESCE(excluded.steps,garmin_daily.steps),distance_m=COALESCE(excluded.distance_m,garmin_daily.distance_m),active_calories=COALESCE(excluded.active_calories,garmin_daily.active_calories),total_calories=COALESCE(excluded.total_calories,garmin_daily.total_calories),
         resting_hr=COALESCE(excluded.resting_hr,garmin_daily.resting_hr),min_hr=COALESCE(excluded.min_hr,garmin_daily.min_hr),max_hr=COALESCE(excluded.max_hr,garmin_daily.max_hr),average_stress=COALESCE(excluded.average_stress,garmin_daily.average_stress),max_stress=COALESCE(excluded.max_stress,garmin_daily.max_stress),
         body_battery=COALESCE(excluded.body_battery,garmin_daily.body_battery),body_battery_low=COALESCE(excluded.body_battery_low,garmin_daily.body_battery_low),body_battery_high=COALESCE(excluded.body_battery_high,garmin_daily.body_battery_high),spo2_avg=COALESCE(excluded.spo2_avg,garmin_daily.spo2_avg),spo2_low=COALESCE(excluded.spo2_low,garmin_daily.spo2_low),
-        respiration_avg=COALESCE(excluded.respiration_avg,garmin_daily.respiration_avg),respiration_sleep=COALESCE(excluded.respiration_sleep,garmin_daily.respiration_sleep),intensity_minutes=COALESCE(excluded.intensity_minutes,garmin_daily.intensity_minutes),sleep_seconds=COALESCE(excluded.sleep_seconds,garmin_daily.sleep_seconds),
+        respiration_avg=COALESCE(excluded.respiration_avg,garmin_daily.respiration_avg),respiration_sleep=COALESCE(excluded.respiration_sleep,garmin_daily.respiration_sleep),intensity_minutes=COALESCE(excluded.intensity_minutes,garmin_daily.intensity_minutes),
+        moderate_intensity_minutes=COALESCE(excluded.moderate_intensity_minutes,garmin_daily.moderate_intensity_minutes),vigorous_intensity_minutes=COALESCE(excluded.vigorous_intensity_minutes,garmin_daily.vigorous_intensity_minutes),sleep_seconds=COALESCE(excluded.sleep_seconds,garmin_daily.sleep_seconds),
         deep_sleep_seconds=COALESCE(excluded.deep_sleep_seconds,garmin_daily.deep_sleep_seconds),light_sleep_seconds=COALESCE(excluded.light_sleep_seconds,garmin_daily.light_sleep_seconds),rem_sleep_seconds=COALESCE(excluded.rem_sleep_seconds,garmin_daily.rem_sleep_seconds),awake_sleep_seconds=COALESCE(excluded.awake_sleep_seconds,garmin_daily.awake_sleep_seconds),
         sleep_score=COALESCE(excluded.sleep_score,garmin_daily.sleep_score),hrv_last_night=COALESCE(excluded.hrv_last_night,garmin_daily.hrv_last_night),hrv_weekly_avg=COALESCE(excluded.hrv_weekly_avg,garmin_daily.hrv_weekly_avg),hrv_5min_high=COALESCE(excluded.hrv_5min_high,garmin_daily.hrv_5min_high),
         hrv_status=COALESCE(excluded.hrv_status,garmin_daily.hrv_status),training_status=COALESCE(excluded.training_status,garmin_daily.training_status),training_readiness=COALESCE(excluded.training_readiness,garmin_daily.training_readiness),vo2_max=COALESCE(excluded.vo2_max,garmin_daily.vo2_max),
@@ -1598,6 +1701,18 @@ export class GarminService {
         this.db.run('UPDATE garmin_daily SET hrv_last_night=:last,hrv_weekly_avg=:weekly,hrv_5min_high=:high,hrv_status=:status WHERE profile_id=:profile AND date=:date', {
           profile: profileId, date: row.date, last, weekly,
           high: nullableNumber(hrv.lastNight5MinHigh), status: textOrNull(hrv.status),
+        })
+      } catch { /* Keep a malformed historical snapshot untouched. */ }
+    }
+    for (const row of this.db.rows<{ date: string; raw_json: string }>(
+      'SELECT date,raw_json FROM garmin_daily WHERE profile_id=:profile AND intensity_minutes IS NOT NULL AND moderate_intensity_minutes IS NULL AND vigorous_intensity_minutes IS NULL',
+      { profile: profileId },
+    )) {
+      try {
+        const { moderate, vigorous } = intensityFromRaw(JSON.parse(row.raw_json))
+        if (moderate === null && vigorous === null) continue
+        this.db.run('UPDATE garmin_daily SET moderate_intensity_minutes=:moderate,vigorous_intensity_minutes=:vigorous WHERE profile_id=:profile AND date=:date', {
+          profile: profileId, date: row.date, moderate, vigorous,
         })
       } catch { /* Keep a malformed historical snapshot untouched. */ }
     }
@@ -1762,21 +1877,38 @@ async function connectApiGet(client: GarminConnectClient, domain: string, path: 
   return response.json()
 }
 
-async function safeFetch<T>(work: () => Promise<T>, fallback: T): Promise<T> {
+class SyncCancelledError extends Error {
+  constructor() { super('已停止 Garmin 同步'); this.name = 'SyncCancelledError' }
+}
+
+function sleepAbortable(ms: number, signal?: AbortSignal): Promise<void> {
+  if (signal?.aborted) return Promise.reject(new SyncCancelledError())
+  return new Promise((resolve, reject) => {
+    const onAbort = () => { cancelTimer(timer); reject(new SyncCancelledError()) }
+    const timer = scheduleTimer(() => { signal?.removeEventListener('abort', onAbort); resolve() }, ms)
+    signal?.addEventListener('abort', onAbort, { once: true })
+  })
+}
+
+async function safeFetch<T>(work: () => Promise<T>, fallback: T, signal?: AbortSignal): Promise<T> {
   for (let attempt = 0; ; attempt++) {
+    if (signal?.aborted) throw new SyncCancelledError()
     try { return await work() }
     catch (error) {
-      // Missing optional endpoints are normal for unsupported devices; network and
-      // server failures must not silently become a successful empty sync.
-      const status = Number((error as { status?: number; statusCode?: number })?.status ?? (error as { statusCode?: number })?.statusCode)
+      if (signal?.aborted) throw new SyncCancelledError()
+      // Empty (204) and missing (404) optional endpoints are normal for days
+      // with no recordings or unsupported devices; network and server failures
+      // must not silently become a successful empty sync.
+      const rawStatus = (error as { status?: number; statusCode?: number })?.status ?? (error as { statusCode?: number })?.statusCode
+      const status = typeof rawStatus === 'number' && Number.isFinite(rawStatus) ? rawStatus : NaN
       const message = error instanceof Error ? error.message : ''
-      if (status === 404 || /\b404\b/.test(message)) return fallback
-      // A long backfill is what trips Garmin's rate limit; waiting it out once or
-      // twice is cheaper than failing a sync that has hundreds of days to go.
+      if (status === 204 || status === 404 || (!Number.isFinite(status) && /\b(?:204|404)\b/.test(message))) return fallback
+      // A long backfill is what trips Garmin's rate limit; waiting it out a few
+      // times is cheaper than failing a sync that has hundreds of days to go.
       const wait = RATE_LIMIT_RETRY_MS[attempt]
-      if ((status === 429 || /\b429\b/.test(message)) && wait !== undefined) {
+      if ((status === 429 || (!Number.isFinite(status) && /\b429\b/.test(message))) && wait !== undefined) {
         const retryAfter = Number((error as { retryAfterSeconds?: number })?.retryAfterSeconds) * 1000
-        await new Promise((resolve) => scheduleTimer(resolve, Number.isFinite(retryAfter) && retryAfter > wait ? Math.min(retryAfter, 60_000) : wait))
+        await sleepAbortable(Number.isFinite(retryAfter) && retryAfter > wait ? Math.min(retryAfter, 60_000) : wait, signal)
         continue
       }
       throw error
@@ -1806,6 +1938,22 @@ function hrvSummaryFromRaw(raw: unknown): Partial<HrvSummary> {
   const payload = asObject(asObject(raw).hrv)
   return asObject(payload.hrvSummary ?? payload) as Partial<HrvSummary>
 }
+function intensityFromRaw(raw: unknown): { moderate: number | null; vigorous: number | null } {
+  const payload = asObject(raw)
+  const list = Array.isArray(payload.intensity_minutes) ? payload.intensity_minutes as DailyIntensityMinutes[] : []
+  if (list.length) {
+    return {
+      moderate: list.reduce((sum, value) => sum + numberOr(value.moderateIntensityMinutes, 0), 0),
+      vigorous: list.reduce((sum, value) => sum + numberOr(value.vigorousIntensityMinutes, 0), 0),
+    }
+  }
+  const detail = asObject(payload.intensity_minutes)
+  const summary = asObject(payload.daily_summary) as Partial<ConnectDailySummary>
+  return {
+    moderate: nullableNumber(summary.moderateIntensityMinutes ?? detail.moderateMinutes ?? detail.moderateIntensityMinutes),
+    vigorous: nullableNumber(summary.vigorousIntensityMinutes ?? detail.vigorousMinutes ?? detail.vigorousIntensityMinutes),
+  }
+}
 function numberOr(value: unknown, fallback: number): number { const number = Number(value); return Number.isFinite(number) ? number : fallback }
 function nullableNumber(value: unknown): number | null { const number = Number(value); return value === null || value === undefined || value === '' || !Number.isFinite(number) ? null : number }
 function textOrNull(value: unknown): string | null { return typeof value === 'string' && value.trim() ? value.trim() : null }
@@ -1831,7 +1979,7 @@ function metricWindows(dates: string[]): string[][] {
 
 /** Columns the dashboard reads; everything except the stored snapshot. */
 const DAILY_COLUMNS = `date,steps,distance_m,active_calories,total_calories,resting_hr,min_hr,max_hr,average_stress,max_stress,
-  body_battery,body_battery_low,body_battery_high,spo2_avg,spo2_low,respiration_avg,respiration_sleep,intensity_minutes,
+  body_battery,body_battery_low,body_battery_high,spo2_avg,spo2_low,respiration_avg,respiration_sleep,intensity_minutes,moderate_intensity_minutes,vigorous_intensity_minutes,
   sleep_seconds,deep_sleep_seconds,light_sleep_seconds,rem_sleep_seconds,awake_sleep_seconds,sleep_score,
   hrv_last_night,hrv_weekly_avg,hrv_5min_high,hrv_status,training_status,training_readiness,vo2_max,fitness_age`
 

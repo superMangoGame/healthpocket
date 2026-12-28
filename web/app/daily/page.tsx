@@ -1,14 +1,14 @@
 "use client";
 
-import { ArrowClockwise, ArrowRight, CalendarBlank, CaretLeft, CaretRight, ChartBar, Flame, Heart, MoonStars, PersonSimpleRun, Robot, Watch, X } from '@phosphor-icons/react';
+import { ArrowClockwise, ArrowRight, CalendarBlank, CaretLeft, CaretRight, ChartBar, Flame, Heart, MoonStars, PersonSimpleRun, Robot, Stop, Watch, X } from '@phosphor-icons/react';
 import Link from 'next/link';
 import { useCallback, useEffect, useId, useMemo, useRef, useState, type ReactNode } from 'react';
-import { Area, AreaChart, Bar, BarChart, CartesianGrid, Cell, Pie, PieChart, ResponsiveContainer, Tooltip, XAxis, YAxis } from 'recharts';
+import { Area, AreaChart, Bar, BarChart, CartesianGrid, Cell, Pie, PieChart, ReferenceLine, ResponsiveContainer, Tooltip, XAxis, YAxis } from 'recharts';
 import { useProfiles } from '@/components/ProfileProvider';
 import { HealthChat } from '@/components/HealthChat';
 import { useHealthChatScope } from '@/components/HealthChatProvider';
 import { apiFetch, ApiError, withProfile } from '@/lib/api';
-import { activityColors, activityHeatmap, activityLabels, change, CONTEXT_DAYS, dashboardPeriod, dateKey, dateList, daysBetween, monthEnd, monthRange, presetRange, rangeLabel, rangePresets, shiftDay, singleMonth, trendSeries, WEEKLY_TREND_THRESHOLD, type DateRange } from '@/lib/garmin-dashboard';
+import { activityColors, activityHeatmap, activityLabels, activitySeries, change, CONTEXT_DAYS, dashboardPeriod, dateKey, dateList, daysBetween, intensityStats, monthEnd, monthRange, presetRange, rangeLabel, rangePresets, shiftDay, singleMonth, trendSeries, WEEKLY_TREND_THRESHOLD, WHO_WEEKLY_INTENSITY_TARGET, type DateRange, type IntensityBarPoint } from '@/lib/garmin-dashboard';
 import { DailyInsightsPanel } from '@/components/DailyInsightsPanel';
 import type { FitnessAge, GarminDashboard, GarminSettings, GarminDailyPoint, GarminActivity } from '@/lib/types';
 
@@ -32,13 +32,13 @@ export default function DailyHealthPage() {
   const [data, setData] = useState<GarminDashboard | null>(null);
   const [loading, setLoading] = useState(true);
   const [syncing, setSyncing] = useState(false);
+  const [cancelling, setCancelling] = useState(false);
   const [stage, setStage] = useState('');
-  const [progress, setProgress] = useState<{ done: number; total: number } | null>(null);
+  const [progress, setProgress] = useState<{ done: number; total: number; current_date?: string | null } | null>(null);
   const [error, setError] = useState('');
   const [notice, setNotice] = useState('');
   const [range, setRange] = useState<DateRange>(() => presetRange('month', today));
   const [selectedDate, setSelectedDate] = useState<string | null>(null);
-  const [weeks, setWeeks] = useState(4);
   const [chat, setChat] = useState(false);
   const [fitness, setFitness] = useState<FitnessAge | null>(null);
   const currentProfile = useRef(activeProfileId);
@@ -54,33 +54,44 @@ export default function DailyHealthPage() {
     finally { if (!signal?.aborted && currentProfile.current === activeProfileId) setLoading(false); }
   }, [activeProfileId, loadFrom, range.to]);
 
-  useEffect(() => { setData(null); setFitness(null); setLoading(true); setError(''); setNotice(''); setSelectedDate(null); setSyncing(false); }, [activeProfileId]);
+  useEffect(() => { setData(null); setFitness(null); setLoading(true); setError(''); setNotice(''); setSelectedDate(null); setSyncing(false); setCancelling(false); }, [activeProfileId]);
   useEffect(() => { const controller = new AbortController(); void load(controller.signal); return () => controller.abort(); }, [load]);
 
   useEffect(() => {
     if (!syncing) return;
     let disposed = false;
+    let lastLoadedDone = 0;
     const poll = async () => {
       try {
         const settings = await apiFetch<GarminSettings>('/garmin/settings');
         if (disposed) return;
-        setStage(settings.running?.stage ?? '正在同步'); setProgress(settings.sync_progress ?? null);
-        if (settings.syncing) return;
-        setSyncing(false); setProgress(null);
+        setStage(settings.running?.stage ?? '正在同步');
+        setProgress(settings.sync_progress ?? null);
+        setCancelling(Boolean(settings.cancelling));
+        if (settings.syncing) {
+          const done = settings.sync_progress?.done ?? 0;
+          if (done > lastLoadedDone && (lastLoadedDone === 0 || done - lastLoadedDone >= 3)) {
+            lastLoadedDone = done;
+            void load();
+          }
+          return;
+        }
+        setSyncing(false); setCancelling(false); setProgress(null);
         if (settings.last_sync_error) setError(settings.last_sync_error);
+        else if (settings.last_sync_result?.stopped) setNotice(`已停止同步：已保存 ${settings.last_sync_result.synced_days} 天健康数据，再次点击「补拉」会从中断处继续。`);
         else if (settings.last_sync_result) setNotice(`同步完成：更新 ${settings.last_sync_result.synced_days} 天健康数据、${settings.last_sync_result.synced_activities} 条运动记录。`);
         window.dispatchEvent(new Event('healthpocket:garmin-status'));
         await load();
       } catch { /* Keep polling */ }
     };
     void poll();
-    const timer = window.setInterval(() => void poll(), 2000);
+    const timer = window.setInterval(() => void poll(), 1500);
     return () => { disposed = true; clearInterval(timer); };
   }, [syncing, load]);
 
   useEffect(() => {
     if (!chat) return;
-    const onKey = (e: KeyboardEvent) => { if (e.key === 'Escape') setChat(false); };
+    const onKey = (e: KeyboardEvent) => { if (e.key === 'Escape' && !document.querySelector('dialog[open]')) setChat(false); };
     window.addEventListener('keydown', onKey);
     return () => window.removeEventListener('keydown', onKey);
   }, [chat]);
@@ -91,18 +102,24 @@ export default function DailyHealthPage() {
   const missing = useMemo(() => dateList(range.from, shownTo).filter(date => !storedDates.has(date)).length, [range.from, shownTo, storedDates]);
   const sync = async () => {
     if (!activeProfileId || syncing) return;
-    setError(''); setNotice(''); setStage('准备同步…'); setProgress(null);
+    setError(''); setNotice(''); setStage('准备同步…'); setProgress(null); setCancelling(false);
     try {
       await apiFetch<GarminSettings>('/garmin/sync', { method: 'POST', headers: { 'content-type': 'application/json' }, body: JSON.stringify({ profile_id: activeProfileId, background: true, ...(missing ? { from: range.from, to: shownTo } : {}) }) });
       setSyncing(true);
     } catch (reason) { setError(failureText(reason, '同步失败')); }
+  };
+  const stopSync = async () => {
+    if (!syncing || cancelling) return;
+    setCancelling(true);
+    try { await apiFetch<GarminSettings>('/garmin/sync', { method: 'DELETE' }); }
+    catch (reason) { setCancelling(false); setError(failureText(reason, '停止同步失败')); }
   };
 
   const month = singleMonth(range, today);
   const label = rangeLabel(range, today);
   const period = useMemo(() => dashboardPeriod(data?.trends ?? [], data?.activities ?? [], range.from, shownTo), [data, range.from, shownTo]);
   const types = useMemo(() => { const groups = new Map<string, number>(); period.rangeActivities.forEach(a => groups.set(a.type, (groups.get(a.type) ?? 0) + 1)); return [...groups].sort((a,b) => b[1]-a[1]).map(([type, count], i) => ({ type, name: activityLabels[type] ?? type, count, color: activityColors[i % activityColors.length] })); }, [period.rangeActivities]);
-  const bars = Array.from({ length: weeks }, (_, i) => { const start = shiftDay(period.end, -(weeks - i) * 7 + 1); const end = shiftDay(start, 6); return { date: start.slice(5).replace('-', '/'), count: (data?.activities ?? []).filter(a => a.date >= start && a.date <= end).length }; });
+  const activityBars = useMemo(() => activitySeries(data?.activities ?? [], range.from, shownTo), [data, range.from, shownTo]);
   const selected = period.rangeActivities.filter(a => a.date === selectedDate);
   const linked = data?.authenticated && data.account_profile_id === activeProfileId;
   const choose = (next: DateRange) => { setRange(next); setSelectedDate(null); setNotice(''); };
@@ -114,6 +131,11 @@ export default function DailyHealthPage() {
     choose(next);
   };
   const progressText = progress && progress.total ? ` · ${progress.done}/${progress.total} 天` : '';
+  const syncStatusText = cancelling
+    ? `正在停止同步${progressText}`
+    : progress?.current_date
+      ? `逐日拉取 ${progress.current_date}${stage && !stage.includes(progress.current_date) ? ` · ${stage}` : ''}${progressText}`
+      : `${stage}${progressText}`;
 
   return (
     <div className="garmin-dashboard">
@@ -132,8 +154,14 @@ export default function DailyHealthPage() {
           </Link>
           <button className="button button-primary" onClick={() => void sync()} disabled={!linked || syncing}>
             <ArrowClockwise className={syncing ? 'batch-spinner' : ''} />
-            {syncing ? `正在同步${progressText}` : missing ? `补拉 ${missing} 天数据` : '手动同步'}
+            {syncing ? (cancelling ? '正在停止…' : `正在同步${progressText}`) : missing ? `补拉 ${missing} 天数据` : '手动同步'}
           </button>
+          {syncing && (
+            <button className="button" onClick={() => void stopSync()} disabled={cancelling}>
+              <Stop weight="fill" />
+              {cancelling ? '停止中' : '停止'}
+            </button>
+          )}
         </div>
       </header>
 
@@ -148,7 +176,7 @@ export default function DailyHealthPage() {
           <input type="date" aria-label="结束日期" value={range.to} min={range.from} max={today} onChange={e => setBound('to', e.target.value)} />
           {month && <button className="gd-range-step" aria-label="下个月" disabled={month >= today.slice(0, 7)} onClick={() => moveMonth(1)}><CaretRight /></button>}
         </div>
-        <span className="gd-range-status">{syncing ? `${stage}${progressText}` : `${daysBetween(range.from, shownTo)} 天 · 已下载 ${daysBetween(range.from, shownTo) - missing} 天`}</span>
+        <span className="gd-range-status">{syncing ? syncStatusText : `${daysBetween(range.from, shownTo)} 天 · 已下载 ${daysBetween(range.from, shownTo) - missing} 天`}</span>
         {syncing && progress && progress.total > 0 && (
           <div className="gd-range-progress" role="progressbar" aria-valuemin={0} aria-valuemax={progress.total} aria-valuenow={progress.done}>
             <i style={{ width: `${progress.done / progress.total * 100}%` }} />
@@ -194,20 +222,23 @@ export default function DailyHealthPage() {
                 <section className="gd-card gd-stats">
                   <div className="gd-card-title">
                     <h2><ChartBar />运动统计</h2>
-                    <select aria-label="运动统计范围" value={weeks} onChange={e => setWeeks(Number(e.target.value))}>
-                      <option value={4}>近 4 周</option>
-                      <option value={8}>近 8 周</option>
-                      <option value={12}>近 12 周</option>
-                    </select>
+                    <span>{label} · {activityBars.granularityLabel}</span>
                   </div>
                   <div className="gd-stat-charts">
                     <div className="gd-bars">
                       <ResponsiveContainer width="100%" height="100%">
-                        <BarChart data={bars}>
+                        <BarChart data={activityBars.points}>
                           <CartesianGrid vertical={false} stroke="var(--line)" />
-                          <XAxis dataKey="date" axisLine={false} tickLine={false} tick={{ fontSize: 11, fill: 'var(--muted)' }} />
-                          <YAxis allowDecimals={false} axisLine={false} tickLine={false} width={24} tick={{ fontSize: 11, fill: 'var(--muted)' }} />
-                          <Tooltip contentStyle={TOOLTIP_STYLE} />
+                          <XAxis dataKey="date" axisLine={false} tickLine={false} minTickGap={22} tick={{ fontSize: 11, fill: 'var(--muted)' }} />
+                          <YAxis allowDecimals={false} axisLine={false} tickLine={false} width={28} tick={{ fontSize: 11, fill: 'var(--muted)' }} />
+                          <Tooltip
+                            contentStyle={TOOLTIP_STYLE}
+                            labelFormatter={(_, payload) => payload?.[0]?.payload?.periodLabel ?? ''}
+                            formatter={(val, _, item) => {
+                              const mins = (item?.payload as { minutes?: number } | undefined)?.minutes ?? 0;
+                              return [`${val} 次${mins ? `（${mins.toLocaleString('zh-CN')} 分钟）` : ''}`, '运动次数'];
+                            }}
+                          />
                           <Bar dataKey="count" name="运动次数" fill="var(--accent)" radius={[4, 4, 0, 0]} maxBarSize={24} />
                         </BarChart>
                       </ResponsiveContainer>
@@ -247,6 +278,8 @@ export default function DailyHealthPage() {
                   )) : <p>当天没有已同步的运动记录。</p>}
                 </section>
               )}
+
+              <IntensityPanel data={data?.trends ?? []} from={range.from} to={shownTo} label={label} />
 
               <div className="gd-trends">
                 <Trend title="睡眠分数" icon={<MoonStars weight="fill" />} field="sleep_score" data={data?.trends ?? []} from={range.from} to={shownTo} label={label} unit="分" color="var(--series-1)" />
@@ -366,6 +399,107 @@ function Kpi({ icon, label, value, unit, note, comparison, tone }: { icon: React
         <p>{note}</p>
       </div>
     </article>
+  );
+}
+
+function IntensityPanel({ data, from, to, label }: { data: GarminDailyPoint[]; from: string; to: string; label: string }) {
+  const stats = useMemo(() => intensityStats(data, from, to), [data, from, to]);
+  const meetsWho = stats.weeklyAvg !== null && stats.weeklyAvg >= WHO_WEEKLY_INTENSITY_TARGET;
+  return (
+    <section className="gd-card gd-intensity">
+      <div className="gd-card-title">
+        <h2><span className="gd-icon orange"><Flame weight="fill" /></span>中高强度时长</h2>
+        <span>{label} · {stats.granularityLabel} · 中等 + 高强度 × 2</span>
+      </div>
+      <div className="gd-intensity-summary">
+        <div className="gd-intensity-metric">
+          <small>折算总时长</small>
+          <strong className="mono">{stats.recordedDays ? number(stats.total) : '—'}<span>分钟</span></strong>
+          <em>{stats.recordedDays ? `${stats.activeDays}/${stats.recordedDays} 天有活动` : '暂无记录'}</em>
+        </div>
+        <div className="gd-intensity-metric">
+          <small>周均强度时长</small>
+          <strong className="mono">{number(stats.weeklyAvg)}<span>分/周</span></strong>
+          <em className={stats.weeklyAvg === null ? '' : meetsWho ? 'ok' : 'warn'}>
+            {stats.weeklyAvg === null ? 'WHO 建议 ≥ 150 分/周' : meetsWho ? '已达 WHO 每周 ≥ 150 分' : `距 WHO 建议差 ${WHO_WEEKLY_INTENSITY_TARGET - stats.weeklyAvg} 分/周`}
+          </em>
+        </div>
+        <div className="gd-intensity-metric">
+          <small>中等 / 高强度</small>
+          <strong className="mono">
+            {stats.recordedDays ? `${number(stats.moderateTotal)} / ${number(stats.vigorousTotal)}` : '—'}
+            <span>分钟</span>
+          </strong>
+          <em>高强度按 ×2 计入总时长</em>
+        </div>
+        <div className="gd-intensity-metric">
+          <small>达标周数</small>
+          <strong className="mono">
+            {stats.totalWeeks ? `${stats.targetWeeks}/${stats.totalWeeks}` : '—'}
+            <span>周</span>
+          </strong>
+          <em>{stats.totalWeeks ? `达标率 ${Math.round(stats.targetWeeks / stats.totalWeeks * 100)}%（≥ 150 分/周）` : '单周 ≥ 150 分钟达标'}</em>
+        </div>
+      </div>
+      <div className="gd-intensity-chart">
+        <ResponsiveContainer width="100%" height="100%">
+          <BarChart data={stats.points} margin={{ top: 10, right: 8, left: -8, bottom: 0 }}>
+            <CartesianGrid vertical={false} stroke="var(--line)" />
+            <XAxis dataKey="date" axisLine={false} tickLine={false} minTickGap={22} tick={{ fontSize: 11, fill: 'var(--muted)' }} />
+            <YAxis allowDecimals={false} axisLine={false} tickLine={false} width={40} tick={{ fontSize: 11, fill: 'var(--muted)' }} />
+            <Tooltip content={<IntensityTooltip hasBreakdown={stats.hasBreakdown} />} />
+            {stats.granularity === 'week' && (
+              <ReferenceLine
+                y={WHO_WEEKLY_INTENSITY_TARGET}
+                stroke="var(--accent)"
+                strokeDasharray="4 4"
+                label={{ value: 'WHO 150分/周', position: 'insideTopRight', fill: 'var(--accent)', fontSize: 11 }}
+              />
+            )}
+            <Bar
+              dataKey="moderate"
+              stackId="intensity"
+              name={stats.hasBreakdown ? '中等强度' : '强度时长'}
+              fill="var(--series-3)"
+              radius={stats.hasBreakdown ? [0, 0, 0, 0] : [4, 4, 0, 0]}
+              maxBarSize={26}
+            />
+            {stats.hasBreakdown && (
+              <Bar
+                dataKey="vigorousWeighted"
+                stackId="intensity"
+                name="高强度（×2 折算）"
+                fill="var(--series-4)"
+                radius={[4, 4, 0, 0]}
+                maxBarSize={26}
+              />
+            )}
+          </BarChart>
+        </ResponsiveContainer>
+      </div>
+      <div className="gd-legend gd-intensity-legend">
+        <span><i style={{ background: 'var(--series-3)' }} />{stats.hasBreakdown ? '中等强度' : '强度时长'}</span>
+        {stats.hasBreakdown && <span><i style={{ background: 'var(--series-4)' }} />高强度（×2 折算）</span>}
+        <small>WHO 建议每周累计 ≥ 150 分钟中高强度活动</small>
+      </div>
+    </section>
+  );
+}
+
+function IntensityTooltip({ active, payload, hasBreakdown }: { active?: boolean; payload?: Array<{ payload: IntensityBarPoint }>; hasBreakdown: boolean }) {
+  if (!active || !payload?.length) return null;
+  const point = payload[0]!.payload;
+  return (
+    <div style={{ ...TOOLTIP_STYLE, padding: '8px 11px', lineHeight: 1.55 }}>
+      <div style={{ fontWeight: 600, marginBottom: 4 }}>{point.periodLabel}</div>
+      <div>折算总时长：<strong className="mono">{point.total.toLocaleString('zh-CN')}</strong> 分钟</div>
+      {hasBreakdown && (
+        <>
+          <div style={{ color: 'var(--series-3)' }}>中等强度：<strong className="mono">{point.moderate.toLocaleString('zh-CN')}</strong> 分钟</div>
+          <div style={{ color: 'var(--series-4)' }}>高强度：<strong className="mono">{point.vigorous.toLocaleString('zh-CN')}</strong> 分钟（×2 折算 {point.vigorousWeighted.toLocaleString('zh-CN')} 分钟）</div>
+        </>
+      )}
+    </div>
   );
 }
 

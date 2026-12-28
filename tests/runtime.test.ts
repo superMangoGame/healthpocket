@@ -19,10 +19,13 @@ import { Aggregation } from '../src/aggregation.ts'
 import { authorizedRequest } from '../src/local-security.ts'
 import { handleStatic, APP_PREFIX } from '../src/static.ts'
 import { AiService, OpenSourceAiRunner, describeModelError, type AiModelRunner, type AiSettings, type InsightOutput } from '../src/ai.ts'
+import { ChatHistory } from '../src/chat-history.ts'
+import { dailyLookups } from '../src/chat-queries.ts'
 import { AiCatalog } from '../src/ai-catalog.ts'
 import { garminFetch, macOsGarminProxy, GarminLoginError, type GarminClientFactory, type GarminClientLike } from '../src/garmin.ts'
 import { cachedGarminOAuthConsumer, createGarminAuthFlow, forgetGarminOAuthConsumer, OAUTH_CONSUMER_URL, obtainGarminOAuthConsumer, REQUEST_BUDGET, REQUEST_TIMEOUT, setGarminConsumerStore, type GarminAuthEndpoints, type GarminConsumerStore } from '../src/garmin-auth.ts'
-import { GarminAuthError } from '@dofek/garmin-connect'
+import { GarminApiError, GarminAuthError } from '@dofek/garmin-connect'
+import { activityHeatmap, activitySeries, daysBetween, intensityStats, presetRange, rangePresets, trendSeries } from '../web/lib/garmin-dashboard.ts'
 import type { GarminTokens } from '@dofek/garmin-connect/types'
 
 function syntheticPdf(examDate = '2025-06-01'): Buffer {
@@ -479,7 +482,9 @@ test('AI settings keep secrets outside the database and insights retain verified
       assert.equal(key, 'private-test-key'); generatedPrompt = prompt
       return { summary: '需要关注指标变化。', highlights: [{ title: '指标偏高', explanation: '该指标高于报告参考范围。', level: 'attention', evidence_ids: ['E001', 'invented'] }], limitations: ['仅有一年数据。'], doctor_questions: ['是否需要复查？'] }
     },
-    stream(_settings: AiSettings, key: string, messages) {
+    async stream(_settings: AiSettings, key: string, messages, tools) {
+      const trend = await tools!.health_metric_trend!.execute!({ title: '空腹血糖' }, { toolCallId: 'x', messages: [], context: undefined })
+      assert.deepEqual(trend.points, [{ date: '2025', value: 7.1 }]); assert.equal(trend.unit, 'mmol/L')
       assert.equal(key, 'private-test-key'); assert.match(JSON.stringify(messages.at(-1)?.content), /附加血压数据/)
       return createUIMessageStream({ execute: ({ writer }) => {
         writer.write({ type: 'reasoning-start', id: 'reasoning-1' })
@@ -657,6 +662,103 @@ test('daily advice reads Garmin only, the overview reads reports only, and the A
   }
 })
 
+test('chat prefetch respects the page, explicit dates, comparisons and follow-up questions', () => {
+  const today = '2026-03-02'
+  const page = { from: '2025-12-01', to: '2025-12-31' }
+  const ranges = (question: string, previous = '') => dailyLookups(question, previous, today, page).map(({ input }) => [input.from, input.to])
+  assert.deepEqual(ranges('这段时间的睡眠'), [[page.from, page.to]])
+  assert.deepEqual(ranges('最近 7 天的静息心率'), [['2026-02-24', today]])
+  assert.deepEqual(ranges('本月和上个月的运动量'), [['2026-02-01', '2026-02-28'], ['2026-03-01', today]])
+  assert.deepEqual(ranges('这周和上周的睡眠'), [['2026-02-23', '2026-03-01'], [today, today]])
+  assert.deepEqual(ranges('那上个月呢？', '我的 HRV 怎么样'), [['2026-02-01', '2026-02-28']])
+  assert.deepEqual(ranges('2024-02-29 到 2024-03-02 步数'), [['2024-02-29', '2024-03-02']])
+  assert.deepEqual(ranges('2026-02-29 睡眠'), [])
+  assert.deepEqual(ranges('列出历年体检异常'), [])
+  assert.equal(dailyLookups('最近 3 个月的恢复状况', '', today)[0]!.name, 'daily_health_insights')
+})
+
+test('chat threads reload from disk with charts, scope follow-ups and never revive deleted turns', async () => {
+  const folder = await mkdtemp(join(tmpdir(), 'healthpocket-threads-'))
+  const previous = process.env.HEALTHPOCKET_DATA_DIR
+  process.env.HEALTHPOCKET_DATA_DIR = folder
+  const prompts: string[] = []
+  let garmin = true
+  const runner: AiModelRunner = {
+    async test() {}, async generate(): Promise<InsightOutput> { throw new Error('not used') },
+    stream(_settings, _key, messages, tools) {
+      prompts.push(JSON.stringify(messages))
+      if (!garmin) assert.equal(tools?.garmin_daily_metrics, undefined)
+      return createUIMessageStream({ execute: ({ writer }) => {
+        writer.write({ type: 'start' })
+        writer.write({ type: 'reasoning-start', id: 'r' })
+        writer.write({ type: 'reasoning-delta', id: 'r', delta: '临时思考' })
+        writer.write({ type: 'reasoning-end', id: 'r' })
+        writer.write({ type: 'text-start', id: 't' })
+        writer.write({ type: 'text-delta', id: 't', delta: '已整理记录' })
+        writer.write({ type: 'text-end', id: 't' })
+        writer.write({ type: 'finish', finishReason: 'stop' })
+      } })
+    },
+  }
+  const start = () => new BackendManager(folder, { aiRunner: runner, garminEnabled: () => garmin })
+  let backend = start()
+  const server = createServer((req, res) => { void backend.proxy(req, res) })
+  try {
+    await backend.ensureStarted(); server.listen(0, '127.0.0.1'); await once(server, 'listening')
+    const address = server.address(); assert.ok(address && typeof address !== 'string')
+    const api = `http://127.0.0.1:${address.port}${API_PREFIX}`
+    const post = (path: string, data: unknown, method = 'POST') => fetch(api + path, { method, headers: { 'content-type': 'application/json' }, body: JSON.stringify(data) })
+    const profile = (await (await fetch(api + '/profiles')).json())[0].id
+    const other = (await (await post('/profiles', { name: '另一档案', relationship: 'parent' })).json()).id
+    const threads = (id = profile) => fetch(api + '/ai/threads?profile_id=' + id).then(response => response.json())
+    const thread = (id = profile, method = 'GET') => fetch(api + '/ai/threads/sleep?profile_id=' + id, { method })
+    const ask = async (thread_id: string, text: string) => {
+      const res = await post('/ai/chat', { profile_id: profile, thread_id, messages: [{ id: 'q' + prompts.length, role: 'user', parts: [{ type: 'text', text }] }] })
+      const response = await res.text()
+      assert.equal(res.status, 200, response)
+      assert.equal(response.match(/"type":"start"/g)?.length, 1)
+      return response
+    }
+    assert.equal((await post('/ai/settings', { provider: 'ollama', model: 'mock' }, 'PUT')).status, 200)
+    backend.database.run("INSERT INTO garmin_daily(profile_id,date,sleep_seconds,hrv_last_night,raw_json,fetched_at) VALUES(:profile,'2026-08-08',25200,44,'{}','now')", { profile })
+    backend.database.run("INSERT INTO garmin_activities(profile_id,activity_id,date,type,name,duration_seconds,raw_json,fetched_at) VALUES(:profile,'a','2026-08-08','running','私人路线',1800,'{}','now')", { profile })
+    const first = await ask('sleep', '2026年8月的睡眠和 HRV 趋势')
+    assert.match(first, /garmin_daily_metrics/); assert.match(first, /"hrv_last_night":44/)
+    assert.match(prompts[0]!, /chat-query/)
+    backend.dispose(); await backend.database.close()
+    backend = start(); await backend.ensureStarted()
+    assert.deepEqual((await threads()).map(({ title, turns }) => [title, turns]), [['2026年8月的睡眠和 HRV 趋势', 1]])
+    assert.deepEqual(await threads(other), [])
+    assert.equal((await thread(other)).status, 404)
+    await thread(other, 'DELETE')
+    const saved = await (await thread()).json()
+    assert.deepEqual(saved.map(item => item.role), ['user', 'assistant'])
+    assert.equal(saved[1].parts[0].output.points[0].hrv_last_night, 44)
+    assert.doesNotMatch(JSON.stringify(saved), /临时思考|garmin-overview|health-records/)
+    assert.match(await ask('sleep', '那 2026 年 7 月呢？'), /2026-07-01/)
+    assert.match(prompts[1]!, /2026年8月的睡眠/); assert.match(prompts[1]!, /已整理记录/)
+    await ask('workouts', '2026-08-08 运动分布')
+    assert.doesNotMatch(prompts[2]!, /已整理记录|私人路线/)
+    const workouts = await (await fetch(api + '/ai/threads/workouts?profile_id=' + profile)).text()
+    assert.match(workouts, /by_type/); assert.doesNotMatch(workouts, /私人路线/)
+    assert.deepEqual((await threads()).map(({ id, turns }) => [id, turns]), [['workouts', 1], ['sleep', 2]])
+    garmin = false
+    assert.doesNotMatch(await ask('off', '我的睡眠'), /garmin_daily_metrics/)
+    assert.doesNotMatch(prompts[3]!, /garmin-overview|chat-query/)
+    assert.equal((await thread(profile, 'DELETE')).status, 204)
+    assert.equal((await thread()).status, 404)
+    const history = new ChatHistory(backend.database)
+    const turn = await history.start(profile, 'waiting', { id: 'pending', role: 'user', parts: [{ type: 'text', text: '提问' }] })
+    assert.equal((await fetch(api + '/data', { method: 'DELETE' })).status, 204)
+    await history.finish(turn, { id: 'late', role: 'assistant', parts: [{ type: 'text', text: '迟到的回答' }] })
+    assert.deepEqual(await threads(), [])
+  } finally {
+    server.closeAllConnections(); server.close(); backend.dispose(); await backend.database.close()
+    if (previous === undefined) delete process.env.HEALTHPOCKET_DATA_DIR; else process.env.HEALTHPOCKET_DATA_DIR = previous
+    await rm(folder, { recursive: true, force: true })
+  }
+})
+
 test('AI chat sees a Garmin overview for the page range and can query Garmin data through profile-bound tools', async () => {
   const folder = await mkdtemp(join(tmpdir(), 'healthpocket-ai-garmin-'))
   const previous = process.env.HEALTHPOCKET_DATA_DIR; process.env.HEALTHPOCKET_DATA_DIR = folder
@@ -691,8 +793,12 @@ test('AI chat sees a Garmin overview for the page range and can query Garmin dat
     const { messages, tools } = captured as { messages: string; tools?: ToolSet }
     assert.match(messages, /garmin-overview/); assert.match(messages, /page_range/); assert.match(messages, /2026-08-28/)
     assert.doesNotMatch(messages, /家人骑行/)
-    assert.deepEqual(Object.keys(tools ?? {}).sort(), ['garmin_activities', 'garmin_daily_metrics'])
+    assert.deepEqual(Object.keys(tools ?? {}).sort(), ['daily_health_insights', 'garmin_activities', 'garmin_daily_metrics'])
+    assert.match(messages, /chat-query/)
     const run = (name: string, input: unknown) => (tools![name]!.execute as (input: unknown, options: unknown) => Promise<Record<string, unknown>>)(input, { toolCallId: 'x', messages: [] })
+    const daily = await run('daily_health_insights', { from: '2026-08-01', to: '2026-08-28' })
+    const page = await (await fetch(`${api}/daily/insights?profile_id=${profile.id}&from=2026-08-01&to=2026-08-28`)).json()
+    assert.deepEqual(daily.context, page.context)
     const august = await run('garmin_daily_metrics', { from: '2026-08-01', to: '2026-08-31', metrics: ['sleep_score', 'sleep_hours'] })
     assert.equal(august.granularity, 'day'); assert.equal((august.points as unknown[]).length, 28)
     assert.deepEqual((august.points as Array<Record<string, unknown>>)[0], { date: '2026-08-01', sleep_score: 71, sleep_hours: 7.5 })
@@ -843,6 +949,12 @@ test('Garmin credentials stay in secret storage while health and activity data a
     backend.database.run('UPDATE garmin_daily SET hrv_last_night=NULL,hrv_weekly_avg=NULL WHERE profile_id=:profile AND date=:date', { profile: profile.id, date: dashboard.latest.date })
     const recovered = await (await fetch(`${api}/garmin/dashboard?profile_id=${profile.id}`)).json()
     assert.equal(recovered.latest.hrv_last_night, 48, 'read an older stored Garmin HRV wrapper without another download')
+    assert.equal(recovered.latest.moderate_intensity_minutes, 20)
+    assert.equal(recovered.latest.vigorous_intensity_minutes, 10)
+    backend.database.run('UPDATE garmin_daily SET moderate_intensity_minutes=NULL,vigorous_intensity_minutes=NULL WHERE profile_id=:profile AND date=:date', { profile: profile.id, date: dashboard.latest.date })
+    const recoveredIntensity = await (await fetch(`${api}/garmin/dashboard?profile_id=${profile.id}`)).json()
+    assert.equal(recoveredIntensity.latest.moderate_intensity_minutes, 20, 'recover moderate intensity from stored snapshot')
+    assert.equal(recoveredIntensity.latest.vigorous_intensity_minutes, 10, 'recover vigorous intensity from stored snapshot')
     const julySync = await fetch(`${api}/garmin/sync`, { method: 'POST', headers: { 'content-type': 'application/json' }, body: JSON.stringify({ profile_id: profile.id, month: '2026-07' }) })
     assert.equal(julySync.status, 200, await julySync.clone().text())
     const julyDashboard = await julySync.json(); assert.equal(julyDashboard.synced_days, 31)
@@ -1806,4 +1918,162 @@ test('a wedged Garmin request stops blocking the ones queued behind it', async (
     if (previous === undefined) delete process.env.HEALTHPOCKET_DATA_DIR; else process.env.HEALTHPOCKET_DATA_DIR = previous
     await rm(folder, { recursive: true, force: true })
   }
+})
+
+test('Garmin sync treats 204 No Content as empty data, runs sequentially one day at a time, and supports stopping/resuming', async () => {
+  const folder = await mkdtemp(join(tmpdir(), 'healthpocket-garmin-204-seq-'))
+  const previous = process.env.HEALTHPOCKET_DATA_DIR; process.env.HEALTHPOCKET_DATA_DIR = folder
+  const secretValues = new Map<string, string>()
+  const tokens: GarminTokens = { oauth1: { oauth_token: 'oauth-one', oauth_token_secret: 'oauth-secret' }, oauth2: {
+    scope: '', jti: 'jti', token_type: 'Bearer', access_token: 'oauth-two', refresh_token: 'refresh', expires_in: 3600,
+    expires_at: Math.floor(Date.now() / 1000) + 3600, refresh_token_expires_in: 7200, refresh_token_expires_at: Math.floor(Date.now() / 1000) + 7200,
+  }, displayName: 'Runner' }
+  const day = (offset: number) => { const value = new Date(); value.setHours(12, 0, 0, 0); value.setDate(value.getDate() + offset); return `${value.getFullYear()}-${String(value.getMonth() + 1).padStart(2, '0')}-${String(value.getDate()).padStart(2, '0')}` }
+
+  let activeDays = 0
+  let maxConcurrentDays = 0
+  let stopAfterCount = 3
+  let cancelCalled = false
+  let apiUrl = ''
+  const order: string[] = []
+  const noContent = () => new GarminApiError('No content available (204)', 204)
+  const emptyDay = day(-5)
+
+  const client = {
+    getTokens: () => tokens, getDisplayName: () => 'Runner',
+    async getDailySummary(date: string) {
+      activeDays += 1
+      maxConcurrentDays = Math.max(maxConcurrentDays, activeDays)
+      order.push(date)
+      await new Promise((resolve) => setTimeout(resolve, 15))
+      activeDays -= 1
+      if (stopAfterCount > 0 && order.length === stopAfterCount && !cancelCalled) {
+        cancelCalled = true
+        void fetch(`${apiUrl}/garmin/sync`, { method: 'DELETE' })
+      }
+      if (date === emptyDay) throw noContent()
+      return { calendarDate: date, totalSteps: 6000 }
+    },
+    async getSleepData(date: string) { if (date === emptyDay) throw noContent(); return { dailySleepDTO: { calendarDate: date, sleepTimeSeconds: 25200, sleepScores: { overall: { value: 82 } } } } },
+    async getHrvSummary(date: string) { if (date === emptyDay) throw noContent(); return { hrvSummary: { calendarDate: date, lastNightAvg: 49, weeklyAvg: 48 } } },
+    async getActivities() { throw noContent() },
+    async getDailyHeartRate() { throw noContent() }, async getDailyStress() { throw noContent() },
+    async getBodyBatteryDaily() { throw noContent() }, async getBodyBatteryEvents() { throw noContent() },
+    async getTrainingStatus() { throw noContent() }, async getTrainingReadiness() { throw noContent() },
+    async getVo2Max() { throw noContent() }, async getRacePredictions() { throw noContent() },
+    async getHillScore() { throw noContent() }, async getEnduranceScore() { throw noContent() },
+    async getDailyRespiration() { throw noContent() }, async getDailySpO2() { throw noContent() },
+    async getDailyIntensityMinutes() { throw noContent() }, async getDailySteps() { throw noContent() },
+    async getFloors() { throw noContent() },
+  } as unknown as GarminClientLike
+  const factory: GarminClientFactory = { async start() { return { status: 'authenticated', tokens } }, async fromTokens() { return client } }
+  const backend = new BackendManager(folder, { secretStore: { get: (id) => secretValues.get(id) ?? null, set: (id, value) => { secretValues.set(id, value) } }, garminClientFactory: factory })
+  const server = createServer((req, res) => { void backend.proxy(req, res).catch((error: unknown) => { res.writeHead(500); res.end(String(error)) }) })
+  try {
+    await backend.ensureStarted(); server.listen(0, '127.0.0.1'); await once(server, 'listening')
+    const address = server.address(); assert.ok(address && typeof address !== 'string')
+    apiUrl = `http://127.0.0.1:${address.port}${API_PREFIX}`
+    const profile = (await (await fetch(`${apiUrl}/profiles`)).json())[0]
+    const post = (path: string, body: unknown, method = 'POST') => fetch(`${apiUrl}${path}`, { method, headers: { 'content-type': 'application/json' }, body: JSON.stringify(body) })
+    assert.equal((await post('/garmin/settings', { email: 'runner@example.com', password: 'pw', region: 'cn', profile_id: profile.id }, 'PUT')).status, 200)
+    const settle = async () => {
+      for (let i = 0; i < 300; i++) {
+        const settings = await (await fetch(`${apiUrl}/garmin/settings`)).json()
+        if (!settings.syncing) return settings
+        await new Promise((resolve) => setTimeout(resolve, 10))
+      }
+      throw new Error('background sync never finished')
+    }
+
+    const range = { profile_id: profile.id, from: day(-7), to: day(0), background: true }
+    assert.equal((await post('/garmin/sync', range)).status, 202)
+    const stopped = await settle()
+    assert.equal(maxConcurrentDays, 1, 'days must be fetched strictly one at a time')
+    assert.equal(stopped.last_sync_error, null)
+    assert.equal(stopped.last_sync_result.stopped, true)
+    assert.ok(stopped.last_sync_result.synced_days >= 3 && stopped.last_sync_result.synced_days < 8, 'stopped mid-range while keeping saved days')
+
+    // Resume the same range: already saved days before the overlap window are skipped,
+    // and the 204 day + 204 activities complete without failing.
+    stopAfterCount = 0
+    order.length = 0
+    assert.equal((await post('/garmin/sync', range)).status, 202)
+    const finished = await settle()
+    assert.equal(finished.last_sync_error, null)
+    assert.equal(finished.last_sync_result.stopped, undefined)
+    assert.equal(maxConcurrentDays, 1)
+    assert.deepEqual(order, [...order].sort(), 'days are fetched in chronological order')
+
+    const rows = backend.database.rows<{ date: string; steps: number | null; total_calories: number | null }>(
+      'SELECT date,steps,total_calories FROM garmin_daily WHERE profile_id=:profile ORDER BY date', { profile: profile.id },
+    )
+    assert.equal(rows.length, 8, 'every day in the range including 204 days is stored')
+    const emptyRow = rows.find((row) => row.date === emptyDay)
+    assert.ok(emptyRow)
+    assert.equal(emptyRow.steps, null)
+    assert.equal(emptyRow.total_calories, null, 'a 204 empty day must not store 0 calories')
+  } finally {
+    server.closeAllConnections(); server.close(); backend.dispose(); await backend.database.close()
+    if (previous === undefined) delete process.env.HEALTHPOCKET_DATA_DIR; else process.env.HEALTHPOCKET_DATA_DIR = previous
+    await rm(folder, { recursive: true, force: true })
+  }
+})
+
+test('daily dashboard supports the 3-year range preset and multi-year chart labels', () => {
+  assert.ok(rangePresets.some((item) => item.id === '3y' && item.label === '近 3 年'))
+  const threeYears = presetRange('3y', '2026-12-28')
+  assert.equal(threeYears.from, '2023-12-29')
+  assert.equal(threeYears.to, '2026-12-28')
+  assert.equal(daysBetween(threeYears.from, threeYears.to), 1096)
+
+  const heatmap = activityHeatmap([], threeYears.from, threeYears.to)
+  assert.ok(heatmap.months.some((m) => m.label === '2024年'))
+  assert.ok(heatmap.months.some((m) => m.label === '2025年'))
+  assert.ok(heatmap.months.some((m) => m.label === '2026年'))
+
+  const series = trendSeries([], threeYears.from, threeYears.to, (row) => row.sleep_score)
+  assert.match(series[0]!.date, /^23\/12\/29$/)
+
+  const activities = [
+    { activity_id: 'a1', date: '2024-01-15', type: 'cycling', name: 'Ride 1', duration_seconds: 3600, distance_m: 20000, calories: 500, average_hr: 140, max_hr: 170, elevation_gain: 100, training_effect: 3.1, anaerobic_training_effect: 0.5 },
+    { activity_id: 'a2', date: '2025-06-10', type: 'indoor_cardio', name: 'Cardio', duration_seconds: 1800, distance_m: null, calories: 250, average_hr: 135, max_hr: 160, elevation_gain: null, training_effect: 2.5, anaerobic_training_effect: 0.2 },
+    { activity_id: 'a3', date: '2026-12-20', type: 'running', name: 'Run', duration_seconds: 2400, distance_m: 7000, calories: 400, average_hr: 150, max_hr: 175, elevation_gain: 50, training_effect: 3.4, anaerobic_training_effect: 1.0 },
+  ]
+  const threeYearBars = activitySeries(activities, threeYears.from, threeYears.to)
+  assert.equal(threeYearBars.granularity, 'month')
+  assert.equal(threeYearBars.totalCount, 3)
+  assert.equal(threeYearBars.totalMinutes, 130)
+  assert.equal(threeYearBars.points.find((p) => p.date === '24/01')?.count, 1)
+  assert.equal(threeYearBars.points.find((p) => p.date === '25/06')?.count, 1)
+  assert.equal(threeYearBars.points.find((p) => p.date === '26/12')?.count, 1)
+
+  const monthBars = activitySeries(activities, '2026-12-01', '2026-12-28')
+  assert.equal(monthBars.granularity, 'week')
+  assert.equal(monthBars.totalCount, 1)
+
+  const dailyPoints = [
+    { date: '2026-12-01', moderate_intensity_minutes: 40, vigorous_intensity_minutes: 60, intensity_minutes: 160 },
+    { date: '2026-12-08', moderate_intensity_minutes: 30, vigorous_intensity_minutes: 20, intensity_minutes: 70 },
+    { date: '2026-12-15', moderate_intensity_minutes: null, vigorous_intensity_minutes: null, intensity_minutes: 180 },
+  ].map((partial) => ({
+    steps: null, distance_m: null, active_calories: null, total_calories: null, resting_hr: null, min_hr: null, max_hr: null,
+    average_stress: null, max_stress: null, body_battery: null, body_battery_low: null, body_battery_high: null, spo2_avg: null, spo2_low: null,
+    respiration_avg: null, respiration_sleep: null, sleep_seconds: null, deep_sleep_seconds: null, light_sleep_seconds: null, rem_sleep_seconds: null,
+    awake_sleep_seconds: null, sleep_score: null, hrv_last_night: null, hrv_weekly_avg: null, hrv_5min_high: null, hrv_status: null,
+    training_status: null, training_readiness: null, vo2_max: null, fitness_age: null, ...partial,
+  }))
+  const intensity = intensityStats(dailyPoints, '2026-12-01', '2026-12-28')
+  assert.equal(intensity.granularity, 'week')
+  assert.equal(intensity.hasBreakdown, true)
+  assert.equal(intensity.total, 410)
+  assert.equal(intensity.moderateTotal, 250)
+  assert.equal(intensity.vigorousTotal, 80)
+  assert.equal(intensity.targetWeeks, 2)
+  assert.equal(intensity.totalWeeks, 3)
+  assert.equal(intensity.points[0]?.moderate, 40)
+  assert.equal(intensity.points[0]?.vigorousWeighted, 120)
+
+  const threeYearIntensity = intensityStats(dailyPoints, threeYears.from, threeYears.to)
+  assert.equal(threeYearIntensity.granularity, 'month')
+  assert.equal(threeYearIntensity.points.find((p) => p.date === '26/12')?.total, 410)
 })

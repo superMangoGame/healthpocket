@@ -3441,7 +3441,7 @@ button.risk-cell:hover {
 .gd-top-grid { display: grid; grid-template-columns: minmax(0, 0.95fr) minmax(0, 1.18fr); gap: 16px; }
 .gd-top-grid.wide { grid-template-columns: 1fr; }
 
-.gd-calendar, .gd-stats, .gd-trend, .gd-insights, .gd-chat-teaser {
+.gd-calendar, .gd-stats, .gd-intensity, .gd-trend, .gd-insights, .gd-chat-teaser {
   padding: 18px 20px;
 }
 
@@ -3532,6 +3532,7 @@ button.risk-cell:hover {
   gap: 4px 6px;
 }
 .gd-heatmap-months { grid-column: 2; display: grid; grid-template-columns: repeat(var(--weeks), var(--cell)); gap: 3px; color: var(--muted); font-size: 11px; }
+.gd-heatmap-months span { white-space: nowrap; }
 .gd-heatmap-days { grid-column: 1; grid-row: 2; display: grid; grid-template-rows: repeat(7, 1fr); gap: 3px; color: var(--muted); font-size: 10.5px; }
 .gd-heatmap-grid { grid-column: 2; grid-row: 2; display: grid; grid-auto-flow: column; grid-template-rows: repeat(7, auto); grid-template-columns: repeat(var(--weeks), var(--cell)); gap: 3px; }
 .gd-heatmap-grid > * { aspect-ratio: 1; min-width: 0; border-radius: 3px; }
@@ -3591,6 +3592,35 @@ button.risk-cell:hover {
 }
 
 .gd-day-detail .gd-card-title > button:hover { background: var(--surface-subtle); color: var(--text); }
+
+.gd-intensity .gd-icon { width: 34px; height: 34px; border-radius: 9px; }
+.gd-intensity-summary {
+  display: grid;
+  grid-template-columns: repeat(4, minmax(0, 1fr));
+  gap: 10px;
+  margin-top: 14px;
+}
+.gd-intensity-metric {
+  padding: 10px 12px;
+  border: 1px solid var(--line);
+  border-radius: var(--radius-sm);
+  background: var(--surface-subtle);
+  display: grid;
+  gap: 3px;
+}
+.gd-intensity-metric small { color: var(--muted); font-size: 11.5px; }
+.gd-intensity-metric strong { color: var(--text); font-size: 20px; line-height: 1.2; letter-spacing: -0.02em; }
+.gd-intensity-metric strong span { margin-left: 4px; font-size: 11.5px; font-weight: 500; color: var(--muted); }
+.gd-intensity-metric em { font-style: normal; color: var(--muted); font-size: 11px; }
+.gd-intensity-metric em.ok { color: var(--normal); font-weight: 500; }
+.gd-intensity-metric em.warn { color: var(--attention); font-weight: 500; }
+.gd-intensity-chart { height: 196px; margin-top: 12px; }
+.gd-intensity-legend { align-items: center; }
+.gd-intensity-legend small { margin-left: auto; font-size: 11.5px; }
+
+@media (max-width: 900px) {
+  .gd-intensity-summary { grid-template-columns: repeat(2, minmax(0, 1fr)); }
+}
 
 .gd-trends {
   display: grid;
@@ -3959,15 +3989,6 @@ button.risk-cell:hover {
   gap: 16px;
 }
 
-.health-chat-heading {
-  display: flex;
-  align-items: center;
-  gap: 12px;
-  flex-wrap: wrap;
-  padding-bottom: 14px;
-  border-bottom: 1px solid var(--line);
-}
-
 .health-chat-icon {
   width: 38px;
   height: 38px;
@@ -3980,16 +4001,6 @@ button.risk-cell:hover {
 }
 
 .health-chat-icon svg { width: 20px; height: 20px; }
-.health-chat-heading > div { flex: 1; min-width: 160px; }
-.health-chat-heading h2 { margin: 0; font-size: 16px; font-weight: 650; }
-.health-chat-model {
-  padding: 4px 10px;
-  border-radius: 99px;
-  background: var(--surface-subtle);
-  border: 1px solid var(--line);
-  font-size: 12px;
-  color: var(--muted);
-}
 
 .health-chat-disabled {
   padding: 28px 16px;
@@ -4006,10 +4017,82 @@ button.risk-cell:hover {
   font-size: 13px;
 }
 
+/* Keep both ends of the conversation visible inside the Obsidian pane.
+   Only messages and the open advice body scroll. */
+.app-shell:has(.insights-page) { height: 100dvh; grid-template-rows: minmax(0, 1fr); }
+.main-content:has(.insights-page) {
+  min-height: 0;
+  flex: 1;
+  padding-block: clamp(10px, 2.4dvh, 26px);
+}
+.main-inner:has(.insights-page) { display: flex; flex-direction: column; height: 100%; max-width: 1120px; }
+.insights-page { flex: 1; min-height: 0; }
+.has-assistant-ui { height: 100%; gap: 12px; min-height: 0; }
+.gd-drawer .has-assistant-ui { height: calc(100% - 38px); clear: both; }
+.chat-toolbar, .chat-thread-actions, .combined-toggle, .chat-chart figcaption {
+  display: flex;
+  align-items: center;
+  gap: 10px;
+}
+.chat-toolbar h2 { font-size: 17px; font-weight: 650; }
+.chat-toolbar > span {
+  min-width: 0;
+  white-space: nowrap;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  font-size: 12px;
+  color: var(--muted);
+}
+.chat-toolbar > :is(h1, h2), .chat-thread-actions { flex: none; }
+.chat-thread-actions { margin-left: auto; gap: 7px; }
+.chat-thread-actions > .button, .combined-body .button { min-height: 33px; padding-inline: 10px; font-size: 12.5px; }
+.combined-advice {
+  flex: none;
+  border-block: 1px solid var(--line);
+  font-size: 13px;
+}
+.combined-toggle { padding: 10px 3px; color: var(--text-soft); font-weight: 600; }
+.combined-toggle svg:first-child { color: var(--accent); font-size: 16px; }
+.combined-toggle small { margin-left: auto; color: var(--muted); font-size: 12px; font-weight: 400; }
+.combined-toggle:hover { color: var(--accent); }
+.combined-advice[open] > .combined-toggle .advice-caret { transform: rotate(180deg); }
+.combined-body {
+  display: grid;
+  gap: 10px;
+  padding: 2px 6px 12px 2px;
+  max-height: min(26dvh, 260px);
+  overflow-y: auto;
+  overscroll-behavior: contain;
+}
+.combined-body .gd-advice-list > li { background: var(--surface-subtle); }
+.chat-history-list { padding: 8px; overflow-y: auto; max-height: min(58dvh, 560px); }
+.chat-history-list > p { padding: 20px; color: var(--muted); font-size: 13px; text-align: center; }
+.chat-history-row { display: grid; grid-template-columns: minmax(0, 1fr) auto; align-items: center; gap: 8px; }
+.chat-history-row button {
+  display: flex;
+  align-items: center;
+  padding: 10px;
+  cursor: pointer;
+  text-align: left;
+  gap: 12px;
+  color: var(--text-soft);
+  border-radius: 8px;
+  transition: background .15s, color .15s;
+}
+.chat-history-row svg { flex: none; }
+.chat-history-row span { min-width: 0; }
+.chat-history-row small { display: block; color: var(--muted); margin-top: 2px; }
+.chat-history-row strong { display: block; font-weight: 550; white-space: nowrap; overflow: hidden; text-overflow: ellipsis; }
+.chat-history-row button:hover { background: var(--surface-hover); }
+.chat-history-row button[aria-current="true"] { background: var(--accent-soft); color: var(--accent); }
+.chat-history-row button:last-child:hover { color: var(--abnormal); background: var(--abnormal-soft); }
+
 .aui-thread {
   display: flex;
+  flex: 1;
+  min-height: 0;
   flex-direction: column;
-  gap: 14px;
+  gap: 12px;
   max-width: 860px;
   width: 100%;
   margin: 0 auto;
@@ -4018,20 +4101,52 @@ button.risk-cell:hover {
 .aui-thread-viewport {
   display: flex;
   flex-direction: column;
-  gap: 14px;
-  min-height: 240px;
-  max-height: 58dvh;
-  overflow-y: auto;
-  padding: 4px 2px;
-}
-
-.aui-thread-viewport:has(+ .combined-advice) {
+  flex: 1;
+  gap: 16px;
   min-height: 0;
+  overflow-y: auto;
+  overflow-x: hidden;
+  overscroll-behavior: contain;
+  padding: 6px 8px 12px;
+  overflow-wrap: anywhere;
 }
-
-.aui-thread-viewport:has(+ .combined-advice) .chat-suggestions {
-  padding-block: 0;
+.aui-thread-viewport > * { flex: none; }
+.chat-welcome { margin: auto; text-align: center; }
+.chat-welcome h2 { font-size: clamp(17px, 2vw, 22px); font-weight: 600; letter-spacing: -.02em; }
+.chat-welcome .chat-suggestions { justify-content: center; }
+.chat-chart {
+  margin: 0 0 12px;
+  padding: 12px;
+  background: var(--surface);
+  border: 1px solid var(--line);
+  border-radius: var(--radius-sm);
+  font-size: 12px;
+  font-variant-numeric: tabular-nums;
 }
+.chat-chart figcaption { margin-bottom: 6px; flex-wrap: wrap; gap: 6px; font-weight: 600; color: var(--text-soft); }
+.chat-chart figcaption > svg { color: var(--accent); }
+.chat-chart figcaption span { margin-left: auto; color: var(--muted); font-weight: 400; }
+.chat-chart figcaption b { color: var(--text); font-size: 15px; }
+.chat-chart select {
+  max-width: 90%;
+  font-size: 13px;
+  background: var(--surface-subtle);
+  border: 1px solid var(--line-strong);
+  padding: 4px;
+  border-radius: 6px;
+  cursor: pointer;
+}
+.chat-activities > div { display: grid; grid-template-columns: minmax(60px, 19%) 1fr auto; gap: 10px; align-items: center; margin-top: 8px; }
+.chat-activities meter { width: 100%; min-width: 0; }
+.chat-activities meter::-webkit-meter-bar { background: var(--surface-subtle); border: none; }
+.chat-activities meter::-webkit-meter-optimum-value { background: var(--accent); border-radius: 5px; }
+.chat-data .gd-advice-hint { margin-bottom: 10px; }
+.aui-markdown pre { overflow-x: auto; }
+.aui-markdown { line-height: 1.8; }
+.aui-markdown :is(h1,h2,h3,h4) { font-size: 1.07em; font-weight: 650; margin: .75em 0 .35em; }
+.aui-markdown :is(ul,ol,p) { margin: .5em 0; }
+.aui-markdown ul { list-style: disc; }
+.aui-markdown ol { list-style: decimal; }
 
 .aui-message {
   max-width: 90%;
@@ -4108,6 +4223,8 @@ button.risk-cell:hover {
 
 .chat-tool-call {
   display: inline-flex;
+  flex-wrap: wrap;
+  max-width: 100%;
   align-items: center;
   gap: 6px;
   margin: 0 0 8px;
@@ -4141,7 +4258,10 @@ button.risk-cell:hover {
 }
 
 .health-chat-composer {
+  flex: none;
   padding: 10px 12px;
+  grid-template-columns: minmax(0, 1fr) auto;
+  align-items: center;
   border-radius: var(--radius-md);
   border: 1px solid var(--line-strong);
   background: var(--surface-sunken);
@@ -4155,6 +4275,8 @@ button.risk-cell:hover {
 }
 
 .health-chat-composer textarea {
+  max-height: 16dvh;
+  overflow-y: auto;
   width: 100%;
   border: 0;
   background: transparent;
@@ -4165,6 +4287,8 @@ button.risk-cell:hover {
   outline: none;
 }
 
+.chat-composer-files:empty { display: none; }
+.chat-composer-files { grid-column: 1 / -1; max-height: 8dvh; overflow-y: auto; }
 .chat-composer-files,
 .chat-message-files {
   display: flex;
@@ -4173,6 +4297,8 @@ button.risk-cell:hover {
 }
 
 .chat-file-chip {
+  max-width: 100%;
+  overflow-wrap: anywhere;
   display: inline-flex;
   align-items: center;
   gap: 6px;
@@ -4232,6 +4358,23 @@ button.risk-cell:hover {
   font-size: 12px;
   color: var(--muted);
   text-align: center;
+}
+
+@media (max-width: 760px), (max-height: 590px) {
+  .has-assistant-ui { padding: 10px; gap: 7px; }
+  .combined-toggle { padding: 6px 2px; }
+  .combined-body { max-height: 19dvh; }
+  .chat-toolbar { gap: 6px; }
+  .chat-toolbar .page-title { font-size: 18px; }
+  .chat-toolbar > span { display: none; }
+  .chat-thread-actions > .button { padding-inline: 7px; gap: 4px; font-size: 12px; }
+  .health-chat-footnote { font-size: 11px; }
+  .aui-thread { gap: 6px; }
+  .aui-thread-viewport { padding-inline: 2px; }
+  .aui-assistant-message { padding: 10px; }
+  .health-chat-composer { padding: 7px; }
+  .chat-welcome .chat-suggestions { padding: 8px 0; }
+  .chat-welcome .chat-suggestions button { padding: 6px 10px; font-size: 12px; }
 }
 
 /* ==========================================================================

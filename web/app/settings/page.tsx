@@ -584,6 +584,7 @@ export default function SettingsPage() {
     setWiping(true);
     try {
       await apiFetch("/data", { method: "DELETE" });
+      window.dispatchEvent(new Event("healthpocket:data-cleared"));
       setWipeConfirmOpen(false);
       setMessage("全部健康数据已删除");
       setError("");
@@ -901,7 +902,7 @@ export default function SettingsPage() {
         <div className="settings-row settings-row-danger">
           <div>
             <h2>永久删除数据</h2>
-            <p>删除当前运行库中的 PDF、派生数据、Garmin 记录和 AI 洞察。</p>
+            <p>删除当前运行库中的 PDF、派生数据、Garmin 记录、AI 洞察与历史会话。</p>
           </div>
           <p>操作完成后无法恢复。建议先点击上方导出完整备份。</p>
           <button className="button button-danger" onClick={() => setWipeConfirmOpen(true)}><Trash /> 删除全部</button>
@@ -911,7 +912,7 @@ export default function SettingsPage() {
       <ConfirmDialog
         open={wipeConfirmOpen}
         title="永久删除本机全部健康数据？"
-        description="将不可逆地清除所有体检 PDF、解析指标、就医记录、Garmin 日常数据与 AI 洞察。账号连接设置和已导出的备份文件不受影响。"
+        description="将不可逆地清除所有体检 PDF、解析指标、就医记录、Garmin 日常数据、AI 洞察与历史会话。账号连接设置和已导出的备份文件不受影响。"
         confirmLabel="确认永久删除"
         danger
         busy={wiping}

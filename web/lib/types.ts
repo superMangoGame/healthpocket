@@ -393,12 +393,13 @@ export interface GarminSettings {
   last_sync_at: string | null;
   last_sync_error: string | null;
   syncing: boolean;
+  cancelling?: boolean;
   updated_at: string | null;
   mfa: GarminMfaPrompt | null;
   /** The action in flight, if any; null when the backend is idle. */
   running: GarminActive | null;
   /** Days fetched so far by the running sync. */
-  sync_progress?: { done: number; total: number } | null;
+  sync_progress?: { done: number; total: number; current_date?: string | null } | null;
   /** What the last successful sync saved; how a background sync reports back. */
   last_sync_result?: GarminSyncResult | null;
   /** False while the experimental Garmin sync is switched off in the Obsidian settings tab. */
@@ -411,6 +412,7 @@ export interface GarminSyncResult {
   from: string | null;
   to: string | null;
   finished_at: string;
+  stopped?: boolean;
 }
 
 /** One finished Garmin action, as recorded by the plugin backend. */
@@ -470,6 +472,8 @@ export interface GarminDailyPoint {
   respiration_avg: number | null;
   respiration_sleep: number | null;
   intensity_minutes: number | null;
+  moderate_intensity_minutes?: number | null;
+  vigorous_intensity_minutes?: number | null;
   sleep_seconds: number | null;
   deep_sleep_seconds: number | null;
   light_sleep_seconds: number | null;
